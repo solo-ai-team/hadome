@@ -23,7 +23,7 @@ No sign-up. **It sends nothing and fetches nothing** (no network access). It use
 Add the GitHub repository it is published in to Claude Code, then install from it:
 
 ```
-/plugin marketplace add <published repository (owner/repo)>
+/plugin marketplace add solo-ai-team/hadome
 /plugin install hadome@solo-ai-team-tools
 ```
 
