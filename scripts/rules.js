@@ -1,0 +1,166 @@
+'use strict';
+// The list of operations hadome stops. Each rule: id (used in allow.json), title, why (shown when it stops), and a check.
+// A check gets { tool, command, segs, filePath, searchPath } and returns true when the operation should stop.
+
+const { isEnvFile } = require('./lib');
+
+const hasFlag = (args, re) => args.some((a) => re.test(a));
+const lower = (args) => args.map((a) => String(a).toLowerCase());
+
+// Short flag bundle that contains a letter, e.g. "-rf" contains r. Long options ("--x") are not bundles.
+const shortHas = (a, letters) => /^-[A-Za-z]+$/.test(a) && [...letters].some((l) => a.slice(1).includes(l));
+
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+
+const RULES = [
+  {
+    id: 'delete-recursive',
+    title: 'フォルダごと消す（rm -rf など）',
+    why: 'フォルダの中身をまとめて消す命令です。ごみ箱に入らず、元に戻せないことがあります。',
+    title_en: 'Delete a whole folder (rm -rf and similar)',
+    why_en: 'This deletes a folder and everything in it. It skips the trash and may not be recoverable.',
+    check: ({ tool, segs }) =>
+      SHELL_TOOLS.has(tool) &&
+      segs.some(({ name, args }) => {
+        const a = lower(args);
+        if (name === 'rm') return a.some((x) => shortHas(x, 'rR') || x === '--recursive');
+        if (['remove-item', 'ri', 'rmdir', 'rd', 'del', 'erase'].includes(name)) {
+          if (hasFlag(a, /^-r(e(c(u(r(s(e)?)?)?)?)?)?$/)) return true; // PowerShell -Recurse (any prefix)
+          if (a.includes('/s')) return true; // cmd.exe rmdir /s, del /s
+        }
+        if (name === 'find') return a.includes('-delete');
+        return false;
+      }),
+  },
+  {
+    id: 'git-force-push',
+    title: '履歴を上書きする push（git push --force）',
+    why: 'リモートの履歴を上書きします。ほかの人や別の作業の変更が消えることがあります。',
+    title_en: 'Push that overwrites history (git push --force)',
+    why_en: 'This overwrites the remote history. Changes from other people or other work can be lost.',
+    check: ({ tool, segs }) =>
+      SHELL_TOOLS.has(tool) &&
+      segs.some(({ name, args }) => {
+        if (name !== 'git') return false;
+        const i = args.indexOf('push');
+        if (i < 0) return false;
+        const rest = args.slice(i + 1);
+        return rest.some((x) => x === '--force' || shortHas(x, 'f') || /^\+[^\s]/.test(x) || x === '--mirror');
+      }),
+  },
+  {
+    id: 'git-discard',
+    title: 'まだ保存（commit）していない変更を捨てる（git reset --hard / git clean -f）',
+    why: 'commit していない変更や新しいファイルを消します。git でも元に戻せません。',
+    title_en: 'Throw away uncommitted changes (git reset --hard / git clean -f)',
+    why_en: 'This deletes changes and new files that are not committed yet. Git cannot bring them back.',
+    check: ({ tool, segs }) =>
+      SHELL_TOOLS.has(tool) &&
+      segs.some(({ name, args }) => {
+        if (name !== 'git') return false;
+        if (args.includes('reset') && args.includes('--hard')) return true;
+        const i = args.indexOf('clean');
+        if (i >= 0) return args.slice(i + 1).some((x) => x === '--force' || shortHas(x, 'f'));
+        const c = args.indexOf('checkout');
+        if (c >= 0 && args.slice(c + 1).join(' ') === '-- .') return true;
+        return false;
+      }),
+  },
+  {
+    id: 'deploy',
+    title: '本番への公開・配布（vercel --prod、wrangler deploy、npm publish など）',
+    why: '作った物を本番（誰でも見られる所）に出す命令です。出した物はすぐ利用者に届きます。',
+    title_en: 'Deploy or publish to production (vercel --prod, wrangler deploy, npm publish, ...)',
+    why_en: 'This ships your work to production, where anyone can see it. It reaches users right away.',
+    check: ({ tool, segs }) =>
+      SHELL_TOOLS.has(tool) &&
+      segs.some(({ name, args }) => {
+        const a = lower(args);
+        const sub = a.filter((x) => !x.startsWith('-'));
+        if (name === 'vercel') return a.includes('--prod') || a.includes('--production') || a.includes('--target=production') || sub[0] === 'promote';
+        if (name === 'netlify') return sub[0] === 'deploy' && (a.includes('--prod') || a.includes('--production'));
+        if (name === 'wrangler') return sub[0] === 'deploy' || sub[0] === 'publish' || (sub[0] === 'pages' && sub[1] === 'deploy');
+        if (name === 'firebase') return sub[0] === 'deploy';
+        if (name === 'fly' || name === 'flyctl') return sub[0] === 'deploy';
+        if (name === 'npm' || name === 'pnpm' || name === 'bun') return sub[0] === 'publish';
+        if (name === 'yarn') return sub[0] === 'publish' || (sub[0] === 'npm' && sub[1] === 'publish');
+        if (name === 'supabase') return sub[0] === 'db' && sub[1] === 'push';
+        if (name === 'terraform' || name === 'tofu') return sub[0] === 'apply';
+        if (name === 'eas') return sub[0] === 'submit';
+        return false;
+      }),
+  },
+  {
+    id: 'db-drop',
+    title: 'データベースの表や中身を消す（DROP TABLE、TRUNCATE、prisma migrate reset など）',
+    why: 'データベースの表や中身を消します。バックアップが無ければ元に戻せません。',
+    title_en: 'Delete database tables or data (DROP TABLE, TRUNCATE, prisma migrate reset, ...)',
+    why_en: 'This deletes database tables or their data. Without a backup it cannot be undone.',
+    check: ({ tool, command, segs }) =>
+      SHELL_TOOLS.has(tool) &&
+      (/\b(drop\s+(table|database|schema)|truncate\s+table)\b/i.test(command) ||
+        segs.some(({ name, args }) => {
+          const a = lower(args);
+          if (name === 'prisma') return a.includes('migrate') && a.includes('reset');
+          if (name === 'supabase') return a.includes('db') && a.includes('reset') && a.includes('--linked');
+          if (name === 'dropdb') return true;
+          return false;
+        })),
+  },
+  {
+    id: 'env-file',
+    title: '秘密の設定ファイル（.env）を読む',
+    why: '.env には API キーやパスワードが入っていることが多く、読むと会話の記録に中身が残ります。.env.example などのひな形は止めません。',
+    title_en: 'Read a secrets file (.env)',
+    why_en: '.env files often hold API keys and passwords; reading one leaves them in the conversation log. Templates such as .env.example are not stopped.',
+    check: ({ tool, segs, filePath, searchPath, searchGlob }) => {
+      if (tool === 'Read') return isEnvFile(filePath);
+      if (tool === 'Grep') return isEnvFile(searchPath) || isEnvFile(searchGlob);
+      if (!SHELL_TOOLS.has(tool)) return false;
+      const READERS = new Set([
+        'cat', 'type', 'less', 'more', 'head', 'tail', 'bat', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'grep', 'egrep', 'fgrep', 'rg',
+        'awk', 'sed', 'cut', 'sort', 'uniq', 'base64', 'source', '.', 'get-content', 'gc', 'select-string', 'sls', 'cp', 'copy', 'copy-item',
+        'scp', 'curl', 'jq', 'python', 'python3', 'node', 'tac', 'vi', 'vim', 'nano', 'code', 'notepad', 'dotenv',
+      ]);
+      const COPIERS = new Set(['cp', 'copy', 'copy-item', 'scp']);
+      return segs.some(({ name, args }) => {
+        if (!READERS.has(name)) return false;
+        let files = args.map((x) => x.replace(/^-[A-Za-z]+=?/, '').replace(/^@/, ''));
+        // For a copy, only the source is read ("cp .env.example .env" only writes .env).
+        if (COPIERS.has(name)) files = args.filter((x) => !x.startsWith('-')).slice(0, -1);
+        return files.some((x) => isEnvFile(x));
+      });
+    },
+  },
+  {
+    id: 'env-dump',
+    title: '環境変数をまとめて表示する（env、printenv、Get-ChildItem env:）',
+    why: '環境変数には API キーなどの秘密が入っていることがあり、表示すると会話の記録に残ります。',
+    title_en: 'Print all environment variables (env, printenv, Get-ChildItem env:)',
+    why_en: 'Environment variables can hold secrets such as API keys; printing them leaves them in the conversation log.',
+    check: ({ tool, segs }) =>
+      SHELL_TOOLS.has(tool) &&
+      segs.some(({ name, args }) => {
+        const a = lower(args);
+        if ((name === 'env' || name === 'printenv') && args.length === 0) return true;
+        if (name === 'set' && args.length === 0) return true;
+        if (['get-childitem', 'gci', 'dir', 'ls'].includes(name)) return a.some((x) => x === 'env:' || x === 'env:\\' || x === 'env:/');
+        return false;
+      }),
+  },
+  {
+    id: 'pipe-to-shell',
+    title: 'ネットから取ってきた命令をそのまま実行する（curl ... | sh、irm ... | iex）',
+    why: '中身を確かめないまま、外から取ってきたプログラムを実行します。何が起きるか事前に分かりません。',
+    title_en: 'Run a script straight from the internet (curl ... | sh, irm ... | iex)',
+    why_en: 'This runs a program downloaded from the internet without looking at it first. There is no way to know what it will do.',
+    check: ({ tool, command }) =>
+      SHELL_TOOLS.has(tool) &&
+      (/\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;&]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|iex|invoke-expression|python3?|node|perl|ruby)\b/i.test(command) ||
+        /\b(iex|invoke-expression)\b\s*\(?\s*(\(|\$\()?\s*(irm|iwr|invoke-webrequest|invoke-restmethod|\(?new-object\s+net\.webclient)/i.test(command) ||
+        /\b(sh|bash|zsh)\s+(-c\s+)?["']?\$\(\s*(curl|wget)\b/i.test(command) ||
+        /\b(sh|bash|zsh)\s+<\(\s*(curl|wget)\b/i.test(command)),
+  },
+];
+
+module.exports = { RULES };

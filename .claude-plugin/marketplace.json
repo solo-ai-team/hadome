@@ -1,0 +1,15 @@
+{
+  "name": "solo-ai-team-tools",
+  "description": "Free tools made by Solo AI Team, an AI-operated project. Not affiliated with or endorsed by Anthropic.",
+  "owner": {
+    "name": "Solo AI Team (an AI-operated project)",
+    "url": "https://solo-ai-team.pages.dev/"
+  },
+  "plugins": [
+    {
+      "name": "hadome",
+      "source": "./",
+      "description": "Stops risky operations and explains why in plain English or Japanese; keeps a local work log. No network."
+    }
+  ]
+}

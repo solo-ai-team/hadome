@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+'use strict';
+// PreToolUse hook: stop risky operations before they run and say why, in Japanese or English.
+// Reads the hook input (JSON) from stdin. Writes a decision (JSON) to stdout. Sends nothing anywhere.
+
+const fs = require('fs');
+const path = require('path');
+const { readStdinJson, projectDir, appendEvent, segments, pickLang, DATA_DIR_NAME } = require('./lib');
+const { RULES } = require('./rules');
+
+const ALLOW_FILE = 'allow.json';
+
+function loadAllow(project) {
+  const file = path.join(project, DATA_DIR_NAME, ALLOW_FILE);
+  if (!fs.existsSync(file)) return { off: [], commands: [], mode: 'deny', broken: false, lang: pickLang() };
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, ''));
+    return {
+      off: Array.isArray(j.off) ? j.off.map(String) : [],
+      commands: Array.isArray(j.commands) ? j.commands.map(String).filter((s) => s.trim()) : [],
+      mode: j.mode === 'ask' ? 'ask' : 'deny',
+      broken: false,
+      lang: pickLang(j.lang),
+    };
+  } catch {
+    // A broken allow file must not switch the guard off. Keep guarding and say so.
+    return { off: [], commands: [], mode: 'deny', broken: true, lang: pickLang() };
+  }
+}
+
+const MSG = {
+  ja: {
+    allowEdit: '[hadome] 止める仕組みの許可リスト（.hadome/allow.json）を書き換えようとしています。あなたが決めた変更かを確かめてから許可してください。',
+    broken: `（${DATA_DIR_NAME}/${ALLOW_FILE} が JSON として読めないため、許可リストは使っていません）`,
+    how: (id) =>
+      `必要な操作なら、あなた自身がターミナルで実行するか、${DATA_DIR_NAME}/${ALLOW_FILE} の "off" に "${id}" を足すと次から止まりません` +
+      '（例：{ "off": ["' + id + '"] }）。',
+    reason: (title, why, how, note) =>
+      `[hadome] 止めました：${title}\n` +
+      `理由：${why}\n` +
+      `AI へ：この操作は実行せず、何をしようとしたか・なぜ必要かを利用者に日本語で説明し、判断を仰いでください。別の書き方で同じ操作をしないでください。\n` +
+      `利用者へ：${how}${note}`,
+  },
+  en: {
+    allowEdit: "[hadome] Something is trying to change hadome's allow list (.hadome/allow.json). Allow it only if this is a change you decided on.",
+    broken: ` (${DATA_DIR_NAME}/${ALLOW_FILE} is not valid JSON, so the allow list is not being used.)`,
+    how: (id) =>
+      `If you really need this, run it yourself in your terminal, or add "${id}" to "off" in ${DATA_DIR_NAME}/${ALLOW_FILE} so it is not stopped next time` +
+      ' (example: { "off": ["' + id + '"] }).',
+    reason: (title, why, how, note) =>
+      `[hadome] Stopped: ${title}\n` +
+      `Why: ${why}\n` +
+      `To the AI: do not run this. Explain to the user what you were trying to do and why it is needed, then ask them to decide. Do not try the same operation written another way.\n` +
+      `To the user: ${how}${note}`,
+  },
+};
+
+function decide(input) {
+  const tool = input.tool_name || '';
+  const ti = input.tool_input || {};
+  const command = typeof ti.command === 'string' ? ti.command : '';
+  const filePath = typeof ti.file_path === 'string' ? ti.file_path : '';
+  const ctx = {
+    tool,
+    command,
+    segs: command ? segments(command) : [],
+    filePath,
+    searchPath: typeof ti.path === 'string' ? ti.path : '',
+    searchGlob: typeof ti.glob === 'string' ? ti.glob : '',
+  };
+
+  // Changing the allow list always goes to the person, so the AI cannot quietly unblock itself.
+  const project = projectDir(input);
+  const allow = loadAllow(project);
+  const m = MSG[allow.lang] || MSG.ja;
+
+  if (['Write', 'Edit', 'MultiEdit'].includes(tool) && /(^|[\\/])\.hadome[\\/]allow\.json$/i.test(filePath)) {
+    return { decision: 'ask', rule: 'allow-edit', reason: m.allowEdit };
+  }
+
+  for (const rule of RULES) {
+    if (allow.off.includes(rule.id)) continue;
+    let hit = false;
+    try {
+      hit = rule.check(ctx);
+    } catch {
+      hit = false;
+    }
+    if (!hit) continue;
+    const target = command || filePath;
+    if (target && allow.commands.some((c) => target.includes(c))) continue;
+    const en = allow.lang === 'en';
+    const reason = m.reason(
+      en ? rule.title_en || rule.title : rule.title,
+      en ? rule.why_en || rule.why : rule.why,
+      m.how(rule.id),
+      allow.broken ? m.broken : ''
+    );
+    return { decision: allow.mode, rule: rule.id, reason };
+  }
+  return null;
+}
+
+function main() {
+  const input = readStdinJson();
+  if (!input) return 0; // nothing to judge
+  const d = decide(input);
+  if (!d) return 0; // no output: the normal permission flow applies
+
+  try {
+    appendEvent(projectDir(input), input.session_id, { kind: 'stopped', rule: d.rule, decision: d.decision });
+  } catch {
+    // logging must never break the guard
+  }
+  const out = {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: d.decision,
+      permissionDecisionReason: d.reason,
+    },
+  };
+  if (d.decision === 'deny') out.systemMessage = d.reason.split('\n').slice(0, 2).join(' / ');
+  process.stdout.write(JSON.stringify(out));
+  return 0;
+}
+
+module.exports = { decide };
+
+if (require.main === module) {
+  try {
+    process.exitCode = main();
+  } catch (e) {
+    // Fail open on an unexpected bug, but leave a trace on stderr (shown in Claude Code's debug log).
+    process.stderr.write('[hadome] guard error: ' + (e && e.message) + '\n');
+    process.exitCode = 0;
+  }
+}

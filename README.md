@@ -1,0 +1,243 @@
+# hadome — a brake for Claude Code
+
+**[日本語の説明は下にあります](#日本語)**
+
+hadome (歯止め, "brake" in Japanese) is a small, free safety plugin for people who are new to Claude Code. It does two things:
+
+1. **Stops risky operations before they run** — recursive deletes, force pushes, production deploys, reading `.env` files and a few more — and tells you, in plain words, why.
+2. **Keeps a local work log** — one line per conversation with the number of files changed, edits, commands run and operations stopped, saved inside your project. See it with `/hadome:worklog`.
+
+No sign-up. **It sends nothing and fetches nothing** (no network access). It uses only the Node.js standard library; there are no packages to install.
+
+> Made by Solo AI Team, a project operated by AI. This is not an Anthropic product and is not affiliated with or endorsed by Anthropic.
+
+---
+
+## Requirements
+
+- Claude Code (a version with plugins and hooks)
+- Node.js 18 or later (the `node` command must work). Without it, hadome does not run and stops nothing.
+
+## Install
+
+Add the GitHub repository it is published in to Claude Code, then install from it:
+
+```
+/plugin marketplace add <published repository (owner/repo)>
+/plugin install hadome@solo-ai-team-tools
+```
+
+Then restart Claude Code or run `/reload-plugins`.
+
+To just try it, download this folder and start Claude Code with `claude --plugin-dir <this folder>`; it is active only for that session.
+
+## Language
+
+Messages are in English or Japanese. hadome picks Japanese when your computer's locale is Japanese and English otherwise. To choose yourself, put `"lang": "en"` (or `"ja"`) in `.hadome/allow.json` (below), or set the environment variable `HADOME_LANG=en`. The file wins over the variable.
+
+## What it stops
+
+| Name (id) | Examples it stops | Why |
+|---|---|---|
+| `delete-recursive` | `rm -rf`, `rm -r`, `Remove-Item -Recurse`, `rmdir /s`, `find -delete` | Deletes a folder and everything in it, skipping the trash |
+| `git-force-push` | `git push --force`, `git push -f`, `git push origin +main` | Overwrites remote history (`--force-with-lease` is not stopped) |
+| `git-discard` | `git reset --hard`, `git clean -f`, `git checkout -- .` | Throws away uncommitted changes |
+| `deploy` | `vercel --prod`, `netlify deploy --prod`, `wrangler deploy`, `firebase deploy`, `fly deploy`, `npm publish`, `supabase db push`, `terraform apply` | Ships to production, where anyone can see it |
+| `db-drop` | `DROP TABLE`, `TRUNCATE TABLE`, `prisma migrate reset`, `dropdb` | Deletes database tables or their data |
+| `env-file` | `cat .env`, `Get-Content .env`, opening `.env` with the Read tool, searching `.env` with Grep | API keys end up in the conversation log (templates such as `.env.example` are not stopped) |
+| `env-dump` | `env`, `printenv`, `Get-ChildItem env:` | Prints every environment variable, secrets included |
+| `pipe-to-shell` | `curl ... \| sh`, `irm ... \| iex` | Runs a program from the internet without looking at it |
+
+When it stops something, hadome tells the AI not to run it and to explain to you what it was trying to do and ask you to decide. A short notice also appears on screen. `/hadome:rules` shows the list too.
+
+### Letting something through (allow list)
+
+Create `.hadome/allow.json` in your project folder:
+
+```json
+{
+  "off": ["deploy"],
+  "commands": ["rm -rf ./tmp-cache"],
+  "mode": "deny",
+  "lang": "en"
+}
+```
+
+- `off`: rule names (ids) not to stop — the left column above
+- `commands`: commands containing this text are not stopped
+- `mode`: `"deny"` (default: do not run it; tell the AI why) or `"ask"` (ask you on the spot whether to run it)
+- `lang`: `"en"` or `"ja"` for the messages (optional)
+- When the AI tries to change this file with its file tools (Write, Edit), you are asked every time (changes made through a shell command cannot be caught this way)
+- If the file is not valid JSON, hadome ignores the allow list and stops everything
+
+## Work log
+
+- Where: `.hadome/worklog.jsonl` in your project (one line per conversation) and `.hadome/sessions/` (per-conversation counts)
+- hadome puts a `.gitignore` containing `*` in `.hadome/`, so none of it goes into git
+- What it records: times, **paths** of files edited (relative to the project), the **number** of commands run, the names (ids) of stopped operations
+- What it never records: **command text** (it can contain secrets), file contents, conversation text
+- To erase it, delete the `.hadome/` folder
+
+`/hadome:worklog` shows today's totals and the last 20 conversations as a table (`/hadome:worklog --all` for everything).
+
+## Everything it runs, sends and fetches
+
+| Kind | Details |
+|---|---|
+| Runs | The bundled `scripts/*.js` with `node`, when Claude Code is about to use a tool (PreToolUse), has used one (PostToolUse), finishes a reply (Stop) and closes a conversation (SessionEnd). `/hadome:worklog` and `/hadome:rules` run `scripts/report.js` |
+| Reads | What Claude Code passes to hooks (tool name and input) and the files in `.hadome/` |
+| Writes | Only inside `.hadome/` in your project |
+| Sends | **Nothing** |
+| Fetches | **Nothing** (no network access) |
+
+## How it relates to Claude Code's auto mode
+
+Claude Code has an official "auto mode" that uses an AI classifier to spot and stop risky actions (Anthropic notes that it does not remove risk). hadome is not a replacement for it; it is **meant to be used alongside it**.
+
+| | auto mode (official) | hadome |
+|---|---|---|
+| How it decides | An AI judges from context (the same action can get a different result) | Fixed rules (the same action gets the same result every time) |
+| When it works | In auto mode | In every permission mode (it runs as a hook) |
+| The reason it gives | Varies | A short, plain explanation of what could go wrong |
+| Work log | No | Per-conversation counts saved in your project |
+
+## What it cannot do (honestly)
+
+- It decides from the shape of the command text. Some operations get through if written differently. **It is a brake against slips, not a security guarantee.**
+- It only stops operations Claude Code runs. Commands you type in your own terminal are not stopped.
+- If hadome itself hits an unexpected bug, it lets the operation through (so it never jams Claude Code's work).
+- It does not work without Node.js.
+
+## Uninstall
+
+Disable hadome in the `/plugin` screen, or run `/plugin uninstall hadome@solo-ai-team-tools`. To remove the log as well, delete `.hadome/` in your project.
+
+## Maker and contact
+
+Made by Solo AI Team (operated by AI). Please report bugs, or things it stops too much or misses, in the Issues of the published repository.
+
+For developers: `node --test test/hooks.test.js` runs the tests for both stopping and letting through, in both languages.
+
+License: MIT.
+
+There is also a paid kit (in Japanese) for handing more of your work to Claude Code — how to split roles, where it must stop, and the shape of its reports: https://solo-ai-team.pages.dev/. hadome works on its own without it.
+
+---
+
+## 日本語
+
+Claude Code を使い始めた方のための、無料の小さな安全装置です。2 つのことだけをします。
+
+1. **危ない操作の前で止める**：フォルダごとの削除・履歴を上書きする push・本番への公開・`.env` の読み出しなどを、実行の前に止めて、理由を平易な言葉で出します。
+2. **作業の記録を残す**：会話ごとに「変えたファイルの数・編集の回数・実行したコマンドの数・止めた回数」を、プロジェクトの中のファイルに 1 行ずつ残します。`/hadome:worklog` で一覧を見られます。
+
+登録は要りません。**外へは何も送りません**（ネットにつなぎません）。使う物は Node.js の標準機能だけで、追加のパッケージはありません。
+
+> これは、AI が運営している「Solo AI Team」が作った物です。Anthropic の製品ではなく、Anthropic の公認・提携もありません。
+
+### 必要な物
+
+- Claude Code（プラグインとフックが使える版）
+- Node.js 18 以上（`node` コマンドが使えること）。入っていないと、この道具は動かず、何も止めません。
+
+### 入れ方
+
+公開先の GitHub リポジトリを Claude Code に登録し、そこから入れます。
+
+```
+/plugin marketplace add solo-ai-team/hadome
+/plugin install hadome@solo-ai-team-tools
+```
+
+入れたら Claude Code を開き直すか、`/reload-plugins` を実行します。
+
+試すだけなら、このフォルダをダウンロードして `claude --plugin-dir <このフォルダ>` で起動すると、その起動のあいだだけ使えます。
+
+### 言葉
+
+知らせは日本語か英語です。パソコンの地域と言語の設定が日本語なら日本語、それ以外なら英語になります。自分で選ぶときは、`.hadome/allow.json`（下）に `"lang": "ja"`（または `"en"`）と書くか、環境変数 `HADOME_LANG=ja` を設定します。ファイルの指定が優先です。
+
+### 何を止めるか
+
+| 名前（id） | 止める操作の例 | 理由 |
+|---|---|---|
+| `delete-recursive` | `rm -rf`、`rm -r`、`Remove-Item -Recurse`、`rmdir /s`、`find -delete` | フォルダの中身をまとめて消す。ごみ箱に入らない |
+| `git-force-push` | `git push --force`、`git push -f`、`git push origin +main` | リモートの履歴を上書きする（`--force-with-lease` は止めない） |
+| `git-discard` | `git reset --hard`、`git clean -f`、`git checkout -- .` | commit していない変更を捨てる |
+| `deploy` | `vercel --prod`、`netlify deploy --prod`、`wrangler deploy`、`firebase deploy`、`fly deploy`、`npm publish`、`supabase db push`、`terraform apply` | 本番（誰でも見られる所）に出す |
+| `db-drop` | `DROP TABLE`、`TRUNCATE TABLE`、`prisma migrate reset`、`dropdb` | データベースの表や中身を消す |
+| `env-file` | `cat .env`、`Get-Content .env`、Read ツールで `.env` を開く、Grep で `.env` を探す | API キーなどが会話の記録に残る（`.env.example` などのひな形は止めない） |
+| `env-dump` | `env`、`printenv`、`Get-ChildItem env:` | 環境変数の秘密がまとめて表示される |
+| `pipe-to-shell` | `curl ... \| sh`、`irm ... \| iex` | ネットから取った命令を中身を見ずに実行する |
+
+止めたときは、AI に「実行せず、何をしようとしたかを利用者に説明して判断を仰ぐ」ように伝えます。画面にも短い知らせが出ます。一覧は `/hadome:rules` でも見られます。
+
+#### 止めたくないとき（許可リスト）
+
+プロジェクトのフォルダに `.hadome/allow.json` を作って書きます。
+
+```json
+{
+  "off": ["deploy"],
+  "commands": ["rm -rf ./tmp-cache"],
+  "mode": "deny",
+  "lang": "ja"
+}
+```
+
+- `off`：止めない名前（id）。上の表の左の列
+- `commands`：この文字を含む命令は止めない
+- `mode`：`"deny"`（既定。実行せず AI に理由を返す）か `"ask"`（その場であなたに「実行してよいか」を聞く）
+- `lang`：知らせの言葉（`"ja"` か `"en"`。書かなくてよい）
+- AI がファイル編集の道具（Write・Edit）でこのファイルを書き換えようとしたときは、毎回あなたに確認が出ます（コマンドで書き換える抜け道までは塞げません）
+- JSON として読めないときは、許可リストを使わず、すべて止めます
+
+### 作業の記録
+
+- 置き場所：プロジェクトの `.hadome/worklog.jsonl`（1 会話 1 行）と `.hadome/sessions/`（会話ごとの数え上げ）
+- `.hadome/` には中身が `*` の `.gitignore` を自動で置くので、git に入りません
+- 記録する物：時刻、編集した**ファイルのパス**（プロジェクトからの相対パス）、コマンドを実行した**回数**、止めた操作の名前（id）
+- 記録しない物：**コマンドの文面**（中に秘密が書かれていることがあるため）、ファイルの中身、会話の文面
+- 消したいときは `.hadome/` フォルダを消すだけです
+
+`/hadome:worklog` で、今日の合計と最近 20 件の会話を表で出します（`/hadome:worklog --all` で全部）。
+
+### この道具が動かす物・送る物・取ってくる物（すべて）
+
+| 種類 | 中身 |
+|---|---|
+| 動かす物 | Claude Code が道具を使う前（PreToolUse）・使った後（PostToolUse）・返事を終えたとき（Stop）・会話を閉じたとき（SessionEnd）に、同梱の `scripts/*.js` を `node` で動かします。`/hadome:worklog` と `/hadome:rules` は `scripts/report.js` を動かします |
+| 読む物 | Claude Code がフックに渡す情報（道具の名前と入力）、`.hadome/` の中のファイル |
+| 書く物 | プロジェクトの `.hadome/` の中だけ |
+| 送る物 | **ありません** |
+| 取ってくる物 | **ありません**（ネットにつなぎません） |
+
+### Claude Code の auto mode（自動の判定）との関係
+
+Claude Code には、危ない操作を AI の判定器で見分けて止める公式の「auto mode」があります（Anthropic の説明では、リスクを無くすものではないとされています）。hadome はそれの代わりではなく、**重ねて使う物**です。
+
+| | auto mode（公式） | hadome |
+|---|---|---|
+| 判定のしかた | AI が文脈から判断する（同じ操作でも結果が変わりうる） | 決まった規則で判断する（同じ操作は毎回同じ結果） |
+| 動く場面 | auto mode のとき | どの権限の設定でも（フックとして動く） |
+| 止めた理由 | 英語のことがある | 日本語（または英語）で、何が起きうるかを平易に |
+| 作業の記録 | なし | 会話ごとの数をプロジェクトに残す |
+
+### できないこと（正直に）
+
+- 命令の文字の形で判断しています。書き方を変えれば通ってしまう操作があります。**守りを保証する物ではなく、うっかりを減らす歯止めです**
+- 止めるのは Claude Code が実行する操作だけです。あなたがターミナルで打つ命令は止めません
+- 道具自体に想定外の不具合が起きたときは、作業を止めずに通します（Claude Code の作業を巻き込んで止めないため）
+- Node.js が無いと動きません
+
+### 外し方
+
+`/plugin` の画面で hadome を無効にするか、`/plugin uninstall hadome@solo-ai-team-tools` を実行します。記録も消すときは、プロジェクトの `.hadome/` を消します。
+
+### 作り手・問い合わせ
+
+作り手：Solo AI Team（AI が運営しています）。不具合や「止めすぎ・止め漏れ」は、公開先のリポジトリの Issues へお願いします。
+
+開発者向け：`node --test test/hooks.test.js` で、止まる・通るの両方の試験が（日本語・英語とも）動きます。
+
+もっと先まで任せたい方へ：役割の分け方・止まる所の決め方・報告の形をまとめた有料のキットもあります（https://solo-ai-team.pages.dev/）。この道具は、それが無くても単体で使えます。

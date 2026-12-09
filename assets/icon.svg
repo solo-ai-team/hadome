@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- hadome（歯止め）＝車輪止め。車輪の前に楔を置いた形 -->
+  <rect width="1024" height="1024" fill="#2f5d50"/>
+  <!-- 地面 -->
+  <rect x="190" y="760" width="644" height="36" rx="18" fill="#fbfaf7"/>
+  <!-- 車輪 -->
+  <circle cx="479" cy="498" r="230" fill="none" stroke="#fbfaf7" stroke-width="64"/>
+  <circle cx="479" cy="498" r="62" fill="#fbfaf7"/>
+  <!-- 楔（歯止め） -->
+  <path d="M600 748 L808 748 L808 540 Z" fill="#f2b84b" stroke="#f2b84b" stroke-width="24" stroke-linejoin="round"/>
+</svg>

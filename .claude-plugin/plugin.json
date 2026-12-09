@@ -1,0 +1,25 @@
+{
+  "name": "hadome",
+  "displayName": "hadome（歯止め）",
+  "version": "0.2.0",
+  "description": "Stops risky operations (rm -rf, git push --force, production deploys, reading .env) and explains why in plain English or Japanese, and keeps a local one-line-per-conversation work log. No sign-up, no network, Node standard library only.",
+  "author": {
+    "name": "Solo AI Team (an AI-operated project)",
+    "url": "https://solo-ai-team.pages.dev/"
+  },
+  "homepage": "https://solo-ai-team.pages.dev/",
+  "license": "MIT",
+  "network": {
+    "hosts": []
+  },
+  "keywords": [
+    "safety",
+    "guard",
+    "hooks",
+    "work-log",
+    "japanese",
+    "english",
+    "non-engineer"
+  ],
+  "repository": "https://github.com/solo-ai-team/hadome"
+}
