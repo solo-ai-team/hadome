@@ -171,7 +171,7 @@ const RULES = [
         if (!READERS.has(name)) return false;
         let files = args.map((x) => x.replace(/^-[A-Za-z]+=?/, '').replace(/^@/, ''));
         // For a copy, only the source is read ("cp .env.example .env" only writes .env).
-        if (COPIERS.has(name)) files = args.filter((x) => !x.startsWith('-')).slice(0, -1);
+        if (COPIERS.has(name)) files = withoutRedirects(args).filter((x) => !x.startsWith('-')).slice(0, -1);
         return files.some((x) => isEnvFile(x));
       });
     },
@@ -186,8 +186,9 @@ const RULES = [
       SHELL_TOOLS.has(tool) &&
       segs.some(({ name, args }) => {
         const a = lower(args);
-        if ((name === 'env' || name === 'printenv') && args.length === 0) return true;
-        if (name === 'set' && args.length === 0) return true;
+        const bare = withoutRedirects(args).length === 0; // "printenv 2>&1" still prints everything
+        if ((name === 'env' || name === 'printenv') && bare) return true;
+        if (name === 'set' && bare) return true;
         if (['get-childitem', 'gci', 'dir', 'ls'].includes(name)) return a.some((x) => x === 'env:' || x === 'env:\\' || x === 'env:/');
         return false;
       }),

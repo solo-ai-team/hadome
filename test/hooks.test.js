@@ -206,6 +206,49 @@ test('lets ordinary operations through (no output)', () => {
   }
 });
 
+// Ordinary things people put around any command. Every new rule is checked against these automatically,
+// because both false alarms so far (0.2.1 search words, 0.2.2 `2>&1`) came from what surrounds an ordinary command,
+// not from the rule's own shape. Add a decoration here when a new false alarm of this kind is found.
+const BASH_DECORATIONS = [
+  (c) => c + ' 2>&1',
+  (c) => c + ' >/dev/null 2>&1',
+  (c) => c + ' 2>/dev/null || true',
+  (c) => c + ' && echo ok',
+  (c) => c + ' | cat',
+  (c) => 'cd app && ' + c,
+];
+const PS_DECORATIONS = [
+  (c) => c + ' 2>$null',
+  (c) => c + ' | Out-Null',
+];
+
+test('ordinary operations still pass with ordinary redirects, chains and pipes around them', () => {
+  const p = tempProject();
+  const wrong = [];
+  for (const [tool, input] of PASS_CASES) {
+    const decorations = tool === 'Bash' ? BASH_DECORATIONS : tool === 'PowerShell' ? PS_DECORATIONS : [];
+    for (const decorate of decorations) {
+      const decorated = { ...input, command: decorate(input.command) };
+      if (guard(p, tool, decorated) !== null) wrong.push(`${tool} ${decorated.command}`);
+    }
+  }
+  assert.deepStrictEqual(wrong, [], 'should pass but stopped');
+});
+
+test('risky operations still stop with ordinary redirects, chains and pipes around them', () => {
+  const p = tempProject();
+  const missed = [];
+  for (const [tool, input, rule] of STOP_CASES) {
+    if (tool !== 'Bash' || input.command.length > 400) continue;
+    for (const decorate of BASH_DECORATIONS) {
+      const decorated = { ...input, command: decorate(input.command) };
+      const d = guard(p, tool, decorated);
+      if (!(d && d.permissionDecisionReason.includes(`"${rule}"`))) missed.push(`${rule}: ${decorated.command}`);
+    }
+  }
+  assert.deepStrictEqual(missed, [], 'should stop but passed');
+});
+
 test('allow.json: "off" turns a rule off, "commands" lets a command through, "mode": "ask" asks instead', () => {
   const p = tempProject();
   fs.mkdirSync(path.join(p, '.hadome'));

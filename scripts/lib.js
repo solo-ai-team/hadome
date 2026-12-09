@@ -193,7 +193,8 @@ function addSegment(ws, segs, depth) {
   while (i < ws.length) {
     const w = ws[i];
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { i++; continue; }
-    if (WRAPPERS.has(baseName(w)) && i + 1 < ws.length) {
+    // "env 2>&1" is env itself (prints everything), not a wrapper around "2>"
+    if (WRAPPERS.has(baseName(w)) && i + 1 < ws.length && !/^([0-9]*|\*|&)[<>]/.test(ws[i + 1])) {
       i++;
       while (i < ws.length && /^-/.test(ws[i]) && i + 1 < ws.length) i++;
       continue;
