@@ -133,6 +133,12 @@ function baseName(word) {
 
 // Split into simple commands. Each segment: { name, args } where name is the lowercased program name.
 function segments(cmd) {
+  const segs = [];
+  segmentsInto(cmd, segs, 0);
+  return segs;
+}
+
+function segmentsInto(cmd, segs, depth) {
   const out = [];
   let words = [];
   const flush = () => {
@@ -144,18 +150,44 @@ function segments(cmd) {
     else words.push(t);
   }
   flush();
-  const segs = [];
-  for (const ws of out) addSegment(ws, segs, 0);
-  return segs;
+  for (const ws of out) addSegment(ws, segs, depth);
+}
+
+// Shells that run a command string: "bash -c '<cmd>'", "sh -lc '<cmd>'", "pwsh -Command <cmd>", "cmd /c <cmd>".
+// Returns the command string, or null.
+const POSIX_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']);
+const PS_SHELLS = new Set(['powershell', 'pwsh']);
+function shellCommandString(name, args) {
+  if (POSIX_SHELLS.has(name)) {
+    for (let k = 0; k < args.length; k++) {
+      const a = args[k];
+      if (/^[-+][oO]$/.test(a)) { k++; continue; } // "-o pipefail" takes a value
+      if (!a.startsWith('-')) return null; // a script file, not -c
+      if ((a === '-c' || (/^-[A-Za-z]+$/.test(a) && a.includes('c'))) && k + 1 < args.length) return args[k + 1];
+    }
+    return null;
+  }
+  if (PS_SHELLS.has(name)) {
+    const k = args.findIndex((a) => /^-(c|command|cmd)$/i.test(a));
+    if (k >= 0 && k + 1 < args.length) return args.slice(k + 1).join(' ');
+    return null;
+  }
+  if (name === 'cmd') {
+    const k = args.findIndex((a) => /^\/[ck]$/i.test(a));
+    if (k >= 0 && k + 1 < args.length) return args.slice(k + 1).join(' ');
+  }
+  return null;
 }
 
 // xargs options that take a separate value ("-n 1", "-I {}"). Case matters: lowercase -i/-l/-e only take an attached value, -p takes none.
 const XARGS_VALUE_FLAGS = new Set(['-n', '-I', '-L', '-P', '-d', '-s', '-E', '-a', '--max-args', '--replace', '--max-lines', '--max-procs', '--delimiter', '--arg-file', '--eof', '--max-chars']);
 const FIND_EXEC = ['-exec', '-execdir', '-ok', '-okdir'];
-const MAX_SEGMENTS = 200; // a guard against crafted, deeply nested commands
+// A guard against crafted, deeply nested commands. Only nested expansions count toward it: the top level grows
+// with the text length only, so a long script is still checked to its end.
+const MAX_SEGMENTS = 5000;
 
 function addSegment(ws, segs, depth) {
-  if (segs.length >= MAX_SEGMENTS) return;
+  if (depth > 0 && segs.length >= MAX_SEGMENTS) return;
   let i = 0;
   // skip VAR=value prefixes and wrappers (and their short flags, e.g. "npx -y")
   while (i < ws.length) {
@@ -191,6 +223,9 @@ function addSegment(ws, segs, depth) {
       }
       if (inner.length) addSegment(inner, segs, depth + 1);
     });
+  } else {
+    const inner = shellCommandString(seg.name, seg.args);
+    if (inner) segmentsInto(inner, segs, depth + 1);
   }
 }
 

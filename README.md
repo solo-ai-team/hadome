@@ -39,12 +39,12 @@ Messages are in English or Japanese. hadome picks Japanese when your computer's 
 
 | Name (id) | Examples it stops | Why |
 |---|---|---|
-| `delete-recursive` | `rm -rf`, `rm -r`, `Remove-Item -Recurse`, `rmdir /s`, `find -delete`, and the same run through `xargs` or `find -exec` | Deletes a folder and everything in it, skipping the trash |
+| `delete-recursive` | `rm -rf`, `rm -r`, `Remove-Item -Recurse`, `rmdir /s`, `find -delete`, and the same run through `xargs`, `find -exec`, or a shell string (`bash -c '...'`, `pwsh -Command`, `cmd /c`) | Deletes a folder and everything in it, skipping the trash |
 | `git-force-push` | `git push --force`, `git push -f`, `git push origin +main` | Overwrites remote history (`--force-with-lease` is not stopped) |
-| `git-discard` | `git reset --hard`, `git clean -f`, `git checkout -- .`, `git restore .`, `git switch --discard-changes`, `git stash drop` | Throws away uncommitted changes |
+| `git-discard` | `git reset --hard`, `git clean -f`, `git checkout -- .`, `git checkout HEAD file`, `git restore .`, `git switch --discard-changes`, `git stash drop` | Throws away uncommitted changes |
 | `deploy` | `vercel --prod`, `netlify deploy --prod`, `wrangler deploy`, `firebase deploy`, `fly deploy`, `npm publish`, `supabase db push`, `terraform apply` | Ships to production, where anyone can see it |
 | `db-drop` | `DROP TABLE`, `TRUNCATE TABLE`, `prisma migrate reset`, `dropdb` | Deletes database tables or their data |
-| `env-file` | `cat .env`, `Get-Content .env`, opening `.env` with the Read tool, searching `.env` with Grep | API keys end up in the conversation log (templates such as `.env.example` are not stopped) |
+| `env-file` | `cat .env`, `Get-Content .env`, `find -name .env -exec cat`, opening `.env` with the Read tool, searching `.env` with Grep | API keys end up in the conversation log (templates such as `.env.example` are not stopped) |
 | `env-dump` | `env`, `printenv`, `Get-ChildItem env:` | Prints every environment variable, secrets included |
 | `pipe-to-shell` | `curl ... \| sh`, `irm ... \| iex` | Runs a program from the internet without looking at it |
 
@@ -68,7 +68,7 @@ Create `.hadome/allow.json` in your project folder:
 - `mode`: `"deny"` (default: do not run it; tell the AI why) or `"ask"` (ask you on the spot whether to run it)
 - `lang`: `"en"` or `"ja"` for the messages (optional)
 - When the AI tries to change this file with its file tools (Write, Edit), you are asked every time (changes made through a shell command cannot be caught this way)
-- If the file is not valid JSON, hadome ignores the allow list and stops everything
+- If the file is not valid JSON, hadome ignores the allow list and applies every rule in the list (ordinary commands still run)
 
 ## Work log
 
@@ -161,12 +161,12 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 
 | 名前（id） | 止める操作の例 | 理由 |
 |---|---|---|
-| `delete-recursive` | `rm -rf`、`rm -r`、`Remove-Item -Recurse`、`rmdir /s`、`find -delete`、`xargs` や `find -exec` 経由の同じ命令 | フォルダの中身をまとめて消す。ごみ箱に入らない |
+| `delete-recursive` | `rm -rf`、`rm -r`、`Remove-Item -Recurse`、`rmdir /s`、`find -delete`、`xargs`・`find -exec`・シェルの文字列（`bash -c '...'`・`pwsh -Command`・`cmd /c`）経由の同じ命令 | フォルダの中身をまとめて消す。ごみ箱に入らない |
 | `git-force-push` | `git push --force`、`git push -f`、`git push origin +main` | リモートの履歴を上書きする（`--force-with-lease` は止めない） |
-| `git-discard` | `git reset --hard`、`git clean -f`、`git checkout -- .`、`git restore .`、`git switch --discard-changes`、`git stash drop` | commit していない変更を捨てる |
+| `git-discard` | `git reset --hard`、`git clean -f`、`git checkout -- .`、`git checkout HEAD ファイル`、`git restore .`、`git switch --discard-changes`、`git stash drop` | commit していない変更を捨てる |
 | `deploy` | `vercel --prod`、`netlify deploy --prod`、`wrangler deploy`、`firebase deploy`、`fly deploy`、`npm publish`、`supabase db push`、`terraform apply` | 本番（誰でも見られる所）に出す |
 | `db-drop` | `DROP TABLE`、`TRUNCATE TABLE`、`prisma migrate reset`、`dropdb` | データベースの表や中身を消す |
-| `env-file` | `cat .env`、`Get-Content .env`、Read ツールで `.env` を開く、Grep で `.env` を探す | API キーなどが会話の記録に残る（`.env.example` などのひな形は止めない） |
+| `env-file` | `cat .env`、`Get-Content .env`、`find -name .env -exec cat`、Read ツールで `.env` を開く、Grep で `.env` を探す | API キーなどが会話の記録に残る（`.env.example` などのひな形は止めない） |
 | `env-dump` | `env`、`printenv`、`Get-ChildItem env:` | 環境変数の秘密がまとめて表示される |
 | `pipe-to-shell` | `curl ... \| sh`、`irm ... \| iex` | ネットから取った命令を中身を見ずに実行する |
 
@@ -190,7 +190,7 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 - `mode`：`"deny"`（既定。実行せず AI に理由を返す）か `"ask"`（その場であなたに「実行してよいか」を聞く）
 - `lang`：知らせの言葉（`"ja"` か `"en"`。書かなくてよい）
 - AI がファイル編集の道具（Write・Edit）でこのファイルを書き換えようとしたときは、毎回あなたに確認が出ます（コマンドで書き換える抜け道までは塞げません）
-- JSON として読めないときは、許可リストを使わず、すべて止めます
+- JSON として読めないときは、許可リストを使わず、一覧のすべてのルールで止めます（普通の命令は止めません）
 
 ### 作業の記録
 

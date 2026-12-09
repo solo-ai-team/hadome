@@ -10,7 +10,19 @@ const lower = (args) => args.map((a) => String(a).toLowerCase());
 // Short flag bundle that contains a letter, e.g. "-rf" contains r. Long options ("--x") are not bundles.
 const shortHas = (a, letters) => /^-[A-Za-z]+$/.test(a) && [...letters].some((l) => a.slice(1).includes(l));
 
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+// Drop output/input redirections ("2>/dev/null", "> out.txt", "2>$null") so they are not read as file names.
+function withoutRedirects(args) {
+  const out = [];
+  for (let k = 0; k < args.length; k++) {
+    const x = args[k];
+    if (/^([0-9]*|\*|&)[<>]+$/.test(x)) { k++; continue; } // "2>" ">" "*>" followed by its target
+    if (/^([0-9]*|\*|&)[<>]/.test(x)) continue; // "2>/dev/null" ">out.txt"
+    out.push(x);
+  }
+  return out;
+}
+
+const SHELL_TOOLS =new Set(['Bash', 'PowerShell']);
 
 // git's subcommand = the first word after "git" that is not an option. Options before it that take a value
 // ("-C <path>", "-c <k=v>") are skipped. Returns { sub, r } (r = the words after the subcommand) or null.
@@ -74,7 +86,11 @@ const RULES = [
         if (sub === 'checkout') {
           // "git checkout -- <files>" / "git checkout ." overwrite the files with the committed version; -f throws away local changes.
           if (r.includes('--') && r.indexOf('--') < r.length - 1) return true;
-          return r.includes('.') || r.includes('--force') || r.some((x) => shortHas(x, 'f'));
+          if (r.includes('.') || r.includes('--force') || r.some((x) => shortHas(x, 'f'))) return true;
+          // "git checkout HEAD app.js" (a commit and then paths) overwrites those files too.
+          // Not when it makes a branch ("-b new start") or is interactive (-p).
+          const makesBranch = r.some((x) => ['--orphan', '--track', '--patch'].includes(x) || shortHas(x, 'bBtp'));
+          return !makesBranch && withoutRedirects(r).filter((x) => !x.startsWith('-')).length >= 2;
         }
         if (sub === 'restore') {
           // "git restore --staged x" only unstages (keeps the change). Anything that touches the working tree discards it.
@@ -144,7 +160,14 @@ const RULES = [
         'scp', 'curl', 'jq', 'python', 'python3', 'node', 'tac', 'vi', 'vim', 'nano', 'code', 'notepad', 'dotenv',
       ]);
       const COPIERS = new Set(['cp', 'copy', 'copy-item', 'scp']);
+      const FIND_EXEC = ['-exec', '-execdir', '-ok', '-okdir'];
       return segs.some(({ name, args }) => {
+        // "find . -name .env -exec cat {} ;": the file name is in the find pattern, not in cat's arguments.
+        if (name === 'find') {
+          const namesEnv = args.some((x, k) => ['-name', '-iname', '-path', '-ipath', '-wholename'].includes(x) && isEnvFile(args[k + 1]));
+          const readsIt = args.some((x, k) => FIND_EXEC.includes(x) && READERS.has(String(args[k + 1] || '').toLowerCase()));
+          return namesEnv && readsIt;
+        }
         if (!READERS.has(name)) return false;
         let files = args.map((x) => x.replace(/^-[A-Za-z]+=?/, '').replace(/^@/, ''));
         // For a copy, only the source is read ("cp .env.example .env" only writes .env).
