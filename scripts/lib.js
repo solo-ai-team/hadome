@@ -144,26 +144,54 @@ function segments(cmd) {
     else words.push(t);
   }
   flush();
-  return out
-    .map((ws) => {
-      let i = 0;
-      // skip VAR=value prefixes and wrappers (and their short flags, e.g. "npx -y")
-      while (i < ws.length) {
-        const w = ws[i];
-        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { i++; continue; }
-        if (WRAPPERS.has(baseName(w)) && i + 1 < ws.length) {
-          i++;
-          while (i < ws.length && /^-/.test(ws[i]) && i + 1 < ws.length) i++;
-          continue;
-        }
-        if ((baseName(w) === 'pnpm' || baseName(w) === 'yarn') && ws[i + 1] === 'dlx') { i += 2; continue; }
-        break;
+  const segs = [];
+  for (const ws of out) addSegment(ws, segs, 0);
+  return segs;
+}
+
+// xargs options that take a separate value ("-n 1", "-I {}"). Case matters: lowercase -i/-l/-e only take an attached value, -p takes none.
+const XARGS_VALUE_FLAGS = new Set(['-n', '-I', '-L', '-P', '-d', '-s', '-E', '-a', '--max-args', '--replace', '--max-lines', '--max-procs', '--delimiter', '--arg-file', '--eof', '--max-chars']);
+const FIND_EXEC = ['-exec', '-execdir', '-ok', '-okdir'];
+const MAX_SEGMENTS = 200; // a guard against crafted, deeply nested commands
+
+function addSegment(ws, segs, depth) {
+  if (segs.length >= MAX_SEGMENTS) return;
+  let i = 0;
+  // skip VAR=value prefixes and wrappers (and their short flags, e.g. "npx -y")
+  while (i < ws.length) {
+    const w = ws[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { i++; continue; }
+    if (WRAPPERS.has(baseName(w)) && i + 1 < ws.length) {
+      i++;
+      while (i < ws.length && /^-/.test(ws[i]) && i + 1 < ws.length) i++;
+      continue;
+    }
+    if ((baseName(w) === 'pnpm' || baseName(w) === 'yarn') && ws[i + 1] === 'dlx') { i += 2; continue; }
+    break;
+  }
+  const rest = ws.slice(i);
+  if (!rest.length) return;
+  const seg = { name: baseName(rest[0]), args: rest.slice(1) };
+  segs.push(seg);
+  if (depth >= 3) return; // nested at most 3 levels deep
+  // Commands run by another command: "xargs rm -rf", "find . -exec rm -rf {} +". Check them as their own segments too.
+  if (seg.name === 'xargs') {
+    let j = 0;
+    while (j < seg.args.length && /^-/.test(seg.args[j])) {
+      j += XARGS_VALUE_FLAGS.has(seg.args[j]) ? 2 : 1;
+    }
+    if (j < seg.args.length) addSegment(seg.args.slice(j), segs, depth + 1);
+  } else if (seg.name === 'find') {
+    seg.args.forEach((a, k) => {
+      if (!FIND_EXEC.includes(a)) return;
+      const inner = [];
+      for (const x of seg.args.slice(k + 1)) {
+        if (x === ';' || x === '\\;' || x === '+' || x === '{}' || FIND_EXEC.includes(x)) break;
+        inner.push(x);
       }
-      const rest = ws.slice(i);
-      if (!rest.length) return null;
-      return { name: baseName(rest[0]), args: rest.slice(1) };
-    })
-    .filter(Boolean);
+      if (inner.length) addSegment(inner, segs, depth + 1);
+    });
+  }
 }
 
 // .env style secret files: ".env", ".env.local", ".env.production", "prod.env" ... but not the shareable templates.

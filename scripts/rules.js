@@ -12,6 +12,17 @@ const shortHas = (a, letters) => /^-[A-Za-z]+$/.test(a) && [...letters].some((l)
 
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 
+// git's subcommand = the first word after "git" that is not an option. Options before it that take a value
+// ("-C <path>", "-c <k=v>") are skipped. Returns { sub, r } (r = the words after the subcommand) or null.
+const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env']);
+function gitSub(name, args) {
+  if (name !== 'git') return null;
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-')) i += GIT_VALUE_OPTS.has(args[i]) ? 2 : 1;
+  if (i >= args.length) return null;
+  return { sub: args[i], r: args.slice(i + 1) };
+}
+
 const RULES = [
   {
     id: 'delete-recursive',
@@ -41,28 +52,38 @@ const RULES = [
     check: ({ tool, segs }) =>
       SHELL_TOOLS.has(tool) &&
       segs.some(({ name, args }) => {
-        if (name !== 'git') return false;
-        const i = args.indexOf('push');
-        if (i < 0) return false;
-        const rest = args.slice(i + 1);
-        return rest.some((x) => x === '--force' || shortHas(x, 'f') || /^\+[^\s]/.test(x) || x === '--mirror');
+        const g = gitSub(name, args);
+        if (!g || g.sub !== 'push') return false;
+        return g.r.some((x) => x === '--force' || shortHas(x, 'f') || /^\+[^\s]/.test(x) || x === '--mirror');
       }),
   },
   {
     id: 'git-discard',
-    title: 'まだ保存（commit）していない変更を捨てる（git reset --hard / git clean -f）',
-    why: 'commit していない変更や新しいファイルを消します。git でも元に戻せません。',
-    title_en: 'Throw away uncommitted changes (git reset --hard / git clean -f)',
-    why_en: 'This deletes changes and new files that are not committed yet. Git cannot bring them back.',
+    title: 'まだ保存（commit）していない変更を捨てる（git reset --hard / git clean -f / git restore . など）',
+    why: 'commit していない変更や新しいファイルを消します。git でもふつうは元に戻せません。',
+    title_en: 'Throw away uncommitted changes (git reset --hard / git clean -f / git restore . and similar)',
+    why_en: 'This deletes changes and new files that are not committed yet. Git usually cannot bring them back.',
     check: ({ tool, segs }) =>
       SHELL_TOOLS.has(tool) &&
       segs.some(({ name, args }) => {
-        if (name !== 'git') return false;
-        if (args.includes('reset') && args.includes('--hard')) return true;
-        const i = args.indexOf('clean');
-        if (i >= 0) return args.slice(i + 1).some((x) => x === '--force' || shortHas(x, 'f'));
-        const c = args.indexOf('checkout');
-        if (c >= 0 && args.slice(c + 1).join(' ') === '-- .') return true;
+        const g = gitSub(name, args);
+        if (!g) return false;
+        const { sub, r } = g;
+        if (sub === 'reset') return r.includes('--hard');
+        if (sub === 'clean') return r.some((x) => x === '--force' || shortHas(x, 'f'));
+        if (sub === 'checkout') {
+          // "git checkout -- <files>" / "git checkout ." overwrite the files with the committed version; -f throws away local changes.
+          if (r.includes('--') && r.indexOf('--') < r.length - 1) return true;
+          return r.includes('.') || r.includes('--force') || r.some((x) => shortHas(x, 'f'));
+        }
+        if (sub === 'restore') {
+          // "git restore --staged x" only unstages (keeps the change). Anything that touches the working tree discards it.
+          const has = (long, letter) => r.includes(long) || r.some((x) => shortHas(x, letter));
+          const stagedOnly = has('--staged', 'S') && !has('--worktree', 'W');
+          return !stagedOnly && r.some((x) => !x.startsWith('-') || x.startsWith('--pathspec-from-file'));
+        }
+        if (sub === 'switch') return r.some((x) => x === '--discard-changes' || x === '--force' || x === '-f');
+        if (sub === 'stash') return r.filter((x) => !x.startsWith('-')).slice(0, 1).some((x) => x === 'drop' || x === 'clear');
         return false;
       }),
   },

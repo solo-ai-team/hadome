@@ -39,9 +39,9 @@ Messages are in English or Japanese. hadome picks Japanese when your computer's 
 
 | Name (id) | Examples it stops | Why |
 |---|---|---|
-| `delete-recursive` | `rm -rf`, `rm -r`, `Remove-Item -Recurse`, `rmdir /s`, `find -delete` | Deletes a folder and everything in it, skipping the trash |
+| `delete-recursive` | `rm -rf`, `rm -r`, `Remove-Item -Recurse`, `rmdir /s`, `find -delete`, and the same run through `xargs` or `find -exec` | Deletes a folder and everything in it, skipping the trash |
 | `git-force-push` | `git push --force`, `git push -f`, `git push origin +main` | Overwrites remote history (`--force-with-lease` is not stopped) |
-| `git-discard` | `git reset --hard`, `git clean -f`, `git checkout -- .` | Throws away uncommitted changes |
+| `git-discard` | `git reset --hard`, `git clean -f`, `git checkout -- .`, `git restore .`, `git switch --discard-changes`, `git stash drop` | Throws away uncommitted changes |
 | `deploy` | `vercel --prod`, `netlify deploy --prod`, `wrangler deploy`, `firebase deploy`, `fly deploy`, `npm publish`, `supabase db push`, `terraform apply` | Ships to production, where anyone can see it |
 | `db-drop` | `DROP TABLE`, `TRUNCATE TABLE`, `prisma migrate reset`, `dropdb` | Deletes database tables or their data |
 | `env-file` | `cat .env`, `Get-Content .env`, opening `.env` with the Read tool, searching `.env` with Grep | API keys end up in the conversation log (templates such as `.env.example` are not stopped) |
@@ -161,9 +161,9 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 
 | 名前（id） | 止める操作の例 | 理由 |
 |---|---|---|
-| `delete-recursive` | `rm -rf`、`rm -r`、`Remove-Item -Recurse`、`rmdir /s`、`find -delete` | フォルダの中身をまとめて消す。ごみ箱に入らない |
+| `delete-recursive` | `rm -rf`、`rm -r`、`Remove-Item -Recurse`、`rmdir /s`、`find -delete`、`xargs` や `find -exec` 経由の同じ命令 | フォルダの中身をまとめて消す。ごみ箱に入らない |
 | `git-force-push` | `git push --force`、`git push -f`、`git push origin +main` | リモートの履歴を上書きする（`--force-with-lease` は止めない） |
-| `git-discard` | `git reset --hard`、`git clean -f`、`git checkout -- .` | commit していない変更を捨てる |
+| `git-discard` | `git reset --hard`、`git clean -f`、`git checkout -- .`、`git restore .`、`git switch --discard-changes`、`git stash drop` | commit していない変更を捨てる |
 | `deploy` | `vercel --prod`、`netlify deploy --prod`、`wrangler deploy`、`firebase deploy`、`fly deploy`、`npm publish`、`supabase db push`、`terraform apply` | 本番（誰でも見られる所）に出す |
 | `db-drop` | `DROP TABLE`、`TRUNCATE TABLE`、`prisma migrate reset`、`dropdb` | データベースの表や中身を消す |
 | `env-file` | `cat .env`、`Get-Content .env`、Read ツールで `.env` を開く、Grep で `.env` を探す | API キーなどが会話の記録に残る（`.env.example` などのひな形は止めない） |
