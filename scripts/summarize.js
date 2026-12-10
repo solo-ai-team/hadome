@@ -28,6 +28,7 @@ function summarize(events, sessionId) {
     files_changed: files.size,
     edits: events.filter((e) => e.kind === 'edit').length,
     commands: events.filter((e) => e.kind === 'command').length,
+    failed: events.filter((e) => e.kind === 'command' && e.failed === true).length,
     stopped: events.filter((e) => e.kind === 'stopped').length,
     replies: events.filter((e) => e.kind === 'turn').length,
     _sid: safeId(sessionId),

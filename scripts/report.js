@@ -11,10 +11,10 @@ const { RULES } = require('./rules');
 const T = {
   ja: {
     noLog: '作業の記録はまだありません。ファイルの変更かコマンドの実行があった会話から、1 会話 1 行で記録されます（このパソコンの .hadome/worklog.jsonl）。',
-    today: (day, n, f, e, c, s) => `## 今日（${day}）：会話 ${n} 件／変えたファイル 延べ ${f}／編集 ${e} 回／コマンド ${c} 回／止めた ${s} 回`,
+    today: (day, n, f, e, c, x, s) => `## 今日（${day}）：会話 ${n} 件／変えたファイル 延べ ${f}／編集 ${e} 回／コマンド ${c} 回（うち失敗 ${x}）／止めた ${s} 回`,
     all: (n) => `## すべての会話（${n} 件）`,
     recent: (k, n) => `## 最近の会話（新しい ${k} 件／全 ${n} 件）`,
-    head: '| 日付 | 時間 | 変えたファイル | 編集 | コマンド | 止めた | 会話 |',
+    head: '| 日付 | 時間 | 変えたファイル | 編集 | コマンド | うち失敗 | 止めた | 会話 |',
     to: '〜',
     where: (p) => `記録の場所：${p}（このパソコンの中だけ。外へは送っていません）`,
     rulesTitle: '## hadome が止める操作',
@@ -28,10 +28,10 @@ const T = {
   },
   en: {
     noLog: 'No work log yet. hadome records one line per conversation once files are changed or commands are run (in .hadome/worklog.jsonl on this computer).',
-    today: (day, n, f, e, c, s) => `## Today (${day}): ${n} conversations / ${f} files changed (total) / ${e} edits / ${c} commands / ${s} stopped`,
+    today: (day, n, f, e, c, x, s) => `## Today (${day}): ${n} conversations / ${f} files changed (total) / ${e} edits / ${c} commands (${x} failed) / ${s} stopped`,
     all: (n) => `## All conversations (${n})`,
     recent: (k, n) => `## Recent conversations (newest ${k} of ${n})`,
-    head: '| Date | Time | Files changed | Edits | Commands | Stopped | Conversation |',
+    head: '| Date | Time | Files changed | Edits | Commands | Failed | Stopped | Conversation |',
     to: '-',
     where: (p) => `Log location: ${p} (on this computer only; nothing is sent anywhere)`,
     rulesTitle: '## Operations hadome stops',
@@ -80,14 +80,14 @@ function showLog(project, all, t) {
   const shown = all ? rows : rows.slice(-20);
   const td = rows.filter((r) => r.date === today);
   const sum = (k) => td.reduce((s, r) => s + (Number(r[k]) || 0), 0);
-  console.log(t.today(today, td.length, sum('files_changed'), sum('edits'), sum('commands'), sum('stopped')));
+  console.log(t.today(today, td.length, sum('files_changed'), sum('edits'), sum('commands'), sum('failed'), sum('stopped')));
   console.log('');
   console.log(all ? t.all(rows.length) : t.recent(shown.length, rows.length));
   console.log('');
   console.log(t.head);
-  console.log('|---|---|---:|---:|---:|---:|---|');
+  console.log('|---|---|---:|---:|---:|---:|---:|---|');
   for (const r of shown) {
-    console.log(`| ${r.date} | ${r.start}${t.to}${r.end} | ${r.files_changed} | ${r.edits} | ${r.commands} | ${r.stopped} | ${r.session} |`);
+    console.log(`| ${r.date} | ${r.start}${t.to}${r.end} | ${r.files_changed} | ${r.edits} | ${r.commands} | ${r.failed === undefined ? '-' : r.failed} | ${r.stopped} | ${r.session} |`);
   }
   console.log('');
   console.log(t.where(path.join(project, DATA_DIR_NAME, 'worklog.jsonl')));

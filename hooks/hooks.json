@@ -1,5 +1,5 @@
 {
-  "description": "hadome: stop risky operations (PreToolUse) and keep a local, per-conversation work log (PostToolUse / Stop / SessionEnd). No network access.",
+  "description": "hadome: stop risky operations (PreToolUse) and keep a local, per-conversation work log (PostToolUse / PostToolUseFailure / Stop / SessionEnd). No network access.",
   "hooks": {
     "PreToolUse": [
       {
@@ -15,6 +15,19 @@
       }
     ],
     "PostToolUse": [
+      {
+        "matcher": "Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/record.js"],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
       {
         "matcher": "Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit",
         "hooks": [

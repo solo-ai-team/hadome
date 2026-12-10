@@ -186,8 +186,14 @@ const RULES = [
       SHELL_TOOLS.has(tool) &&
       segs.some(({ name, args }) => {
         const a = lower(args);
-        const bare = withoutRedirects(args).length === 0; // "printenv 2>&1" still prints everything
-        if ((name === 'env' || name === 'printenv') && bare) return true;
+        const plain = lower(withoutRedirects(args)); // "printenv 2>&1" still prints everything
+        const bare = plain.length === 0;
+        const helpOnly = plain.some((x) => x === '--help' || x === '--version');
+        // env with no command after it prints the environment ("env", "env -0", "env -u HOME", "env FOO=1"),
+        // unless it starts from an empty one ("env -i FOO=1" prints only FOO).
+        if (name === 'env') return !helpOnly && !plain.some((x) => x === '-' || x === '--ignore-environment' || shortHas(x, 'i'));
+        // printenv without a variable name prints all of them ("printenv", "printenv -0").
+        if (name === 'printenv') return !helpOnly && plain.every((x) => x.startsWith('-'));
         if (name === 'set' && bare) return true;
         if (['get-childitem', 'gci', 'dir', 'ls'].includes(name)) return a.some((x) => x === 'env:' || x === 'env:\\' || x === 'env:/');
         return false;
@@ -201,7 +207,7 @@ const RULES = [
     why_en: 'This runs a program downloaded from the internet without looking at it first. There is no way to know what it will do.',
     check: ({ tool, command }) =>
       SHELL_TOOLS.has(tool) &&
-      (/\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;&]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|iex|invoke-expression|python3?|node|perl|ruby)\b/i.test(command) ||
+      (/\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;&]*\|\s*(?:(?:sudo|doas|timeout|nice|nohup|env|stdbuf)\b[^|;&]*?\s+)?(sh|bash|zsh|dash|iex|invoke-expression|python3?|node|perl|ruby)(?=$|[\s|;&)'"])/i.test(command) ||
         /\b(iex|invoke-expression)\b\s*\(?\s*(\(|\$\()?\s*(irm|iwr|invoke-webrequest|invoke-restmethod|\(?new-object\s+net\.webclient)/i.test(command) ||
         /\b(sh|bash|zsh)\s+(-c\s+)?["']?\$\(\s*(curl|wget)\b/i.test(command) ||
         /\b(sh|bash|zsh)\s+<\(\s*(curl|wget)\b/i.test(command)),

@@ -5,7 +5,7 @@
 hadome (歯止め, "brake" in Japanese) is a small, free safety plugin for people who are new to Claude Code. It does two things:
 
 1. **Stops risky operations before they run** — recursive deletes, force pushes, production deploys, reading `.env` files and a few more — and tells you, in plain words, why.
-2. **Keeps a local work log** — one line per conversation with the number of files changed, edits, commands run and operations stopped, saved inside your project. See it with `/hadome:worklog`.
+2. **Keeps a local work log** — one line per conversation with the number of files changed, edits, commands run (and how many of them failed) and operations stopped, saved inside your project. See it with `/hadome:worklog`.
 
 No sign-up. **It sends nothing and fetches nothing** (no network access). It uses only the Node.js standard library; there are no packages to install.
 
@@ -48,6 +48,8 @@ Messages are in English or Japanese. hadome picks Japanese when your computer's 
 | `env-dump` | `env`, `printenv`, `Get-ChildItem env:` | Prints every environment variable, secrets included |
 | `pipe-to-shell` | `curl ... \| sh`, `irm ... \| iex` | Runs a program from the internet without looking at it |
 
+Every rule also looks behind words that only wrap another command (`sudo -u root`, `timeout 10`, `nice`, `nohup`, `env A=1`, `time`, `stdbuf` ...) and inside commands run in a container or on another computer (`docker exec`, `docker compose exec`, `docker run`, `kubectl exec ... --`, `ssh host '...'`). Text in quotes that is only shown or searched (`echo "rm -rf x"`, `git grep "docker exec"`) is not stopped. SQL such as `DROP TABLE` and `curl … | sh` are looked for anywhere in the line, even inside quotes.
+
 When it stops something, hadome tells the AI not to run it and to explain to you what it was trying to do and ask you to decide. A short notice also appears on screen. `/hadome:rules` shows the list too.
 
 ### Letting something through (allow list)
@@ -74,8 +76,9 @@ Create `.hadome/allow.json` in your project folder:
 
 - Where: `.hadome/worklog.jsonl` in your project (one line per conversation) and `.hadome/sessions/` (per-conversation counts)
 - hadome puts a `.gitignore` containing `*` in `.hadome/`, so none of it goes into git
-- What it records: times, **paths** of files edited (relative to the project), the **number** of commands run, the names (ids) of stopped operations
-- What it never records: **command text** (it can contain secrets), file contents, conversation text
+- What it records: times, **paths** of files edited (relative to the project), the **number** of commands run and how many of them failed (exit code not 0, or stopped partway), the names (ids) of stopped operations
+- A failed command is counted too: Claude Code reports a command that fails as a separate event (PostToolUseFailure), and hadome listens to both. Edits that fail change nothing, so they are not counted. Commands you refuse at a permission prompt never run, so they are not counted
+- What it never records: **command text** (it can contain secrets), error messages, file contents, conversation text
 - To erase it, delete the `.hadome/` folder
 
 `/hadome:worklog` shows today's totals and the last 20 conversations as a table (`/hadome:worklog --all` for everything).
@@ -84,7 +87,7 @@ Create `.hadome/allow.json` in your project folder:
 
 | Kind | Details |
 |---|---|
-| Runs | The bundled `scripts/*.js` with `node`, when Claude Code is about to use a tool (PreToolUse), has used one (PostToolUse), finishes a reply (Stop) and closes a conversation (SessionEnd). `/hadome:worklog` and `/hadome:rules` run `scripts/report.js` |
+| Runs | The bundled `scripts/*.js` with `node`, when Claude Code is about to use a tool (PreToolUse), has used one (PostToolUse) or a tool failed (PostToolUseFailure), finishes a reply (Stop) and closes a conversation (SessionEnd). `/hadome:worklog` and `/hadome:rules` run `scripts/report.js` |
 | Reads | What Claude Code passes to hooks (tool name and input) and the files in `.hadome/` |
 | Writes | Only inside `.hadome/` in your project |
 | Sends | **Nothing** |
@@ -129,7 +132,7 @@ There is also a paid kit (in Japanese) for handing more of your work to Claude C
 Claude Code を使い始めた方のための、無料の小さな安全装置です。2 つのことだけをします。
 
 1. **危ない操作の前で止める**：フォルダごとの削除・履歴を上書きする push・本番への公開・`.env` の読み出しなどを、実行の前に止めて、理由を平易な言葉で出します。
-2. **作業の記録を残す**：会話ごとに「変えたファイルの数・編集の回数・実行したコマンドの数・止めた回数」を、プロジェクトの中のファイルに 1 行ずつ残します。`/hadome:worklog` で一覧を見られます。
+2. **作業の記録を残す**：会話ごとに「変えたファイルの数・編集の回数・実行したコマンドの数（うち失敗した数）・止めた回数」を、プロジェクトの中のファイルに 1 行ずつ残します。`/hadome:worklog` で一覧を見られます。
 
 登録は要りません。**外へは何も送りません**（ネットにつなぎません）。使う物は Node.js の標準機能だけで、追加のパッケージはありません。
 
@@ -170,6 +173,8 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 | `env-dump` | `env`、`printenv`、`Get-ChildItem env:` | 環境変数の秘密がまとめて表示される |
 | `pipe-to-shell` | `curl ... \| sh`、`irm ... \| iex` | ネットから取った命令を中身を見ずに実行する |
 
+どの規則も、別の命令を包んで動かすだけの語（`sudo -u root`・`timeout 10`・`nice`・`nohup`・`env A=1`・`time`・`stdbuf` など）の後ろと、コンテナの中や別のコンピューターで動かす命令（`docker exec`・`docker compose exec`・`docker run`・`kubectl exec ... --`・`ssh host '...'`）の中も見ます。表示や検索のための引用符の中の文字（`echo "rm -rf x"`・`git grep "docker exec"`）は止めません。`DROP TABLE` などの SQL と `curl … | sh` は、引用符の中でも見つけたら止めます。
+
 止めたときは、AI に「実行せず、何をしようとしたかを利用者に説明して判断を仰ぐ」ように伝えます。画面にも短い知らせが出ます。一覧は `/hadome:rules` でも見られます。
 
 #### 止めたくないとき（許可リスト）
@@ -196,8 +201,9 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 
 - 置き場所：プロジェクトの `.hadome/worklog.jsonl`（1 会話 1 行）と `.hadome/sessions/`（会話ごとの数え上げ）
 - `.hadome/` には中身が `*` の `.gitignore` を自動で置くので、git に入りません
-- 記録する物：時刻、編集した**ファイルのパス**（プロジェクトからの相対パス）、コマンドを実行した**回数**、止めた操作の名前（id）
-- 記録しない物：**コマンドの文面**（中に秘密が書かれていることがあるため）、ファイルの中身、会話の文面
+- 記録する物：時刻、編集した**ファイルのパス**（プロジェクトからの相対パス）、コマンドを実行した**回数**とそのうち失敗した（終了コードが 0 でない、または途中で止まった）回数、止めた操作の名前（id）
+- 失敗したコマンドも数えます：Claude Code は失敗したコマンドを別の知らせ（PostToolUseFailure）で伝えるので、hadome は両方を受け取ります。失敗した編集は何も変えていないので数えません。許可の確認であなたが断ったコマンドは実行されていないので数えません
+- 記録しない物：**コマンドの文面**（中に秘密が書かれていることがあるため）、エラーの文面、ファイルの中身、会話の文面
 - 消したいときは `.hadome/` フォルダを消すだけです
 
 `/hadome:worklog` で、今日の合計と最近 20 件の会話を表で出します（`/hadome:worklog --all` で全部）。
@@ -206,7 +212,7 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 
 | 種類 | 中身 |
 |---|---|
-| 動かす物 | Claude Code が道具を使う前（PreToolUse）・使った後（PostToolUse）・返事を終えたとき（Stop）・会話を閉じたとき（SessionEnd）に、同梱の `scripts/*.js` を `node` で動かします。`/hadome:worklog` と `/hadome:rules` は `scripts/report.js` を動かします |
+| 動かす物 | Claude Code が道具を使う前（PreToolUse）・使った後（PostToolUse）・道具が失敗したとき（PostToolUseFailure）・返事を終えたとき（Stop）・会話を閉じたとき（SessionEnd）に、同梱の `scripts/*.js` を `node` で動かします。`/hadome:worklog` と `/hadome:rules` は `scripts/report.js` を動かします |
 | 読む物 | Claude Code がフックに渡す情報（道具の名前と入力）、`.hadome/` の中のファイル |
 | 書く物 | プロジェクトの `.hadome/` の中だけ |
 | 送る物 | **ありません** |

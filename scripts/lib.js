@@ -123,8 +123,158 @@ function tokenize(cmd) {
   return tokens;
 }
 
-// Words that only wrap the real command.
-const WRAPPERS = new Set(['sudo', 'command', 'exec', 'time', 'nohup', 'env', 'npx', 'bunx', 'pnpx', 'call', 'start']);
+// Words that only wrap the real command written after them ("sudo -u root rm -rf x", "timeout 10 rm -rf x").
+// v = options that take a separate value ("-u root"), pos = plain words before the command ("10" for timeout),
+// str = options whose value is itself a command string ("env -S '...'", "flock f -c '...'").
+const WRAPPERS = {
+  sudo: { v: ['-u', '-g', '-h', '-p', '-C', '-D', '-r', '-t', '-T', '-U', '-R', '--user', '--group', '--host', '--prompt', '--close-from', '--chdir', '--role', '--type', '--command-timeout', '--other-user', '--chroot'] },
+  doas: { v: ['-u', '-a', '-C'] },
+  su: { v: ['-s', '--shell', '-g', '--group', '-G', '--supp-group'], pos: 1, str: ['-c', '--command'] },
+  runuser: { v: ['-s', '--shell', '-g', '--group', '-G', '--supp-group', '-u', '--user'], pos: 1, str: ['-c', '--command'] },
+  command: {},
+  exec: { v: ['-a'] },
+  time: { v: ['-f', '-o', '--format', '--output'] },
+  nohup: {},
+  env: { v: ['-u', '-C', '--unset', '--chdir'], str: ['-S', '--split-string'] },
+  nice: { v: ['-n', '--adjustment'] },
+  timeout: { v: ['-s', '-k', '--signal', '--kill-after'], pos: 1 },
+  stdbuf: { v: ['-i', '-o', '-e', '--input', '--output', '--error'] },
+  ionice: { v: ['-c', '-n', '-p', '--class', '--classdata', '--pid'] },
+  taskset: { pos: 1 },
+  chroot: { v: ['--userspec', '--groups'], pos: 1 },
+  setsid: {},
+  flock: { v: ['-w', '-E', '--timeout', '--wait', '--conflict-exit-code'], pos: 1, str: ['-c', '--command'] },
+  unbuffer: {},
+  watch: { v: ['-n', '--interval'], joinRest: true }, // watch runs the rest of the line with "sh -c"
+  npx: { v: ['-p', '--package'] },
+  bunx: {},
+  pnpx: {},
+  call: {},
+  start: {},
+};
+const isRedirect = (w) => /^([0-9]*|\*|&)[<>]/.test(w);
+
+// If ws[i] is a wrapper, find where the wrapped command starts. Returns { next } (index of the command),
+// { str } (a command string to split again), or null (not a wrapper, or nothing after it: "env", "env 2>&1", "nice").
+function unwrap(ws, i) {
+  const spec = Object.prototype.hasOwnProperty.call(WRAPPERS, baseName(ws[i])) ? WRAPPERS[baseName(ws[i])] : null;
+  if (!spec) return null;
+  const v = new Set(spec.v || []);
+  const str = spec.str || [];
+  let pos = spec.pos || 0;
+  let j = i + 1;
+  for (;;) {
+    // options
+    while (j < ws.length) {
+      const a = ws[j];
+      if (a === '--') { j++; break; }
+      if (a === '-') { j++; continue; } // "su - root", "env -"
+      if (str.includes(a)) return j + 1 < ws.length ? { str: ws.slice(j + 1).join(' ') } : null;
+      const attached = str.map((s) => (s.startsWith('--') ? s + '=' : s)).find((s) => a.startsWith(s) && a.length > s.length);
+      if (attached) return { str: [a.slice(attached.length), ...ws.slice(j + 1)].join(' ') };
+      if (!/^-./.test(a)) break;
+      if (a.startsWith('--')) j += a.includes('=') || !v.has(a) ? 1 : 2;
+      else if (v.has(a) || (/^-[A-Za-z]+$/.test(a) && v.has('-' + a.slice(-1)))) j += 2; // "-u root", "-Eu root"
+      else j++; // "-E", "-10", "-oL"
+    }
+    if (pos > 0 && j < ws.length && !isRedirect(ws[j])) { j++; pos--; continue; }
+    break;
+  }
+  if (!ws.slice(j).some((w) => !isRedirect(w))) return null;
+  return spec.joinRest ? { str: ws.slice(j).join(' ') } : { next: j };
+}
+
+// Commands that run a command inside a container or on another computer:
+// "docker exec [-it] <c> <cmd>", "docker compose exec <svc> <cmd>", "kubectl exec <pod> -- <cmd>", "ssh <host> '<cmd>'".
+// Returns the words of the inner command, or null.
+const CONTAINER_CLIS = new Set(['docker', 'podman', 'nerdctl']);
+const COMPOSE_CLIS = new Set(['docker-compose', 'podman-compose']);
+const DOCKER_GLOBAL_V = new Set(['-H', '--host', '--context', '-c', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey']);
+const COMPOSE_GLOBAL_V = new Set(['-f', '--file', '-p', '--project-name', '--profile', '--env-file', '--project-directory', '--ansi', '--progress', '--parallel']);
+const DOCKER_EXEC_V = new Set(['-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir', '--detach-keys', '--index']);
+const DOCKER_RUN_V = new Set([
+  ...DOCKER_EXEC_V, '-v', '--volume', '-p', '--publish', '--name', '--network', '--net', '--entrypoint', '--mount', '-l', '--label',
+  '--platform', '--pull', '-h', '--hostname', '-m', '--memory', '--cpus', '--add-host', '--dns', '--cap-add', '--cap-drop', '--device',
+  '--gpus', '--ipc', '--pid', '--restart', '--runtime', '--security-opt', '--shm-size', '--tmpfs', '--ulimit', '--volumes-from',
+  '--label-file', '--log-driver', '--log-opt', '--cidfile', '--expose', '--group-add', '--link', '--stop-signal', '--stop-timeout',
+  '--user', '--uts', '--userns', '--cgroupns', '--network-alias', '-a', '--attach', '--env-from-file',
+  '--memory-swap', '--memory-reservation', '--memory-swappiness', '--cpuset-cpus', '--cpuset-mems', '--cpu-shares', '-c', '--cpu-period',
+  '--cpu-quota', '--sysctl', '--ip', '--ip6', '--mac-address', '--dns-search', '--dns-option', '--health-cmd', '--health-interval',
+  '--health-retries', '--health-timeout', '--health-start-period', '--pids-limit', '--oom-score-adj', '--storage-opt', '--isolation',
+  '--cgroup-parent', '--annotation', '--domainname', '--blkio-weight',
+]);
+const KUBE_V = new Set([
+  '-n', '--namespace', '--context', '--kubeconfig', '--cluster', '--user', '-s', '--server', '--as', '--as-group', '--token',
+  '-c', '--container', '-f', '--filename', '--pod-running-timeout', '--request-timeout', '-l', '--selector',
+]);
+const SSH_V = new Set(['-B', '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-P', '-p', '-Q', '-R', '-S', '-W', '-w']);
+
+// Skip options (those in v take the next word as their value). Returns the index of the first plain word.
+function skipOpts(args, j, v) {
+  while (j < args.length && /^-./.test(args[j]) && args[j] !== '--') {
+    const a = args[j];
+    if (a.startsWith('--')) j += a.includes('=') || !v.has(a) ? 1 : 2;
+    else if (v.has(a) || (/^-[A-Za-z]+$/.test(a) && v.has('-' + a.slice(-1)))) j += 2;
+    else j++;
+  }
+  return j;
+}
+
+// "<sub> [opts] <target> <cmd...>" → the words of <cmd>
+function afterTarget(args, j, v) {
+  j = skipOpts(args, j, v);
+  if (args[j] === '--') j++;
+  const rest = args.slice(j + 1);
+  return rest[0] === '--' ? rest.slice(1) : rest; // "ssh host -- cmd"
+}
+
+// "run [opts] <image> <args...>": with "--entrypoint <x>" the container runs "<x> <args...>", not <args>.
+// "--entrypoint ''" clears it, so <args> is the command. A value with spaces is split into words
+// (docker compose does; for plain docker it is the safer reading for a guard).
+function runInner(args, j) {
+  let ep = null;
+  for (let k = j; k < args.length && /^-./.test(args[k]) && args[k] !== '--'; k++) {
+    const a = args[k];
+    if (a === '--entrypoint') { ep = args[k + 1] == null ? '' : String(args[k + 1]); k++; continue; }
+    if (a.startsWith('--entrypoint=')) { ep = a.slice('--entrypoint='.length); continue; }
+    if (a.startsWith('--') ? !a.includes('=') && DOCKER_RUN_V.has(a) : DOCKER_RUN_V.has(a) || (/^-[A-Za-z]+$/.test(a) && DOCKER_RUN_V.has('-' + a.slice(-1)))) k++;
+  }
+  const rest = afterTarget(args, j, DOCKER_RUN_V);
+  if (ep == null || !ep.trim()) return rest;
+  return [...ep.trim().split(/\s+/), ...rest];
+}
+
+function composeInner(args, j) {
+  j = skipOpts(args, j, COMPOSE_GLOBAL_V);
+  if (args[j] === 'exec') return afterTarget(args, j + 1, DOCKER_EXEC_V);
+  if (args[j] === 'run') return runInner(args, j + 1);
+  return null;
+}
+
+function innerCommand(name, args) {
+  if (CONTAINER_CLIS.has(name)) {
+    let j = skipOpts(args, 0, DOCKER_GLOBAL_V);
+    if (args[j] === 'container') j++;
+    if (args[j] === 'exec') return afterTarget(args, j + 1, DOCKER_EXEC_V);
+    if (args[j] === 'run') return runInner(args, j + 1);
+    if (args[j] === 'compose') return composeInner(args, j + 1);
+    return null;
+  }
+  if (COMPOSE_CLIS.has(name)) return composeInner(args, 0);
+  if (name === 'kubectl' || name === 'oc') {
+    let j = skipOpts(args, 0, KUBE_V);
+    if (args[j] !== 'exec') return null;
+    const dd = args.indexOf('--', j + 1);
+    if (dd >= 0) return args.slice(dd + 1); // "kubectl exec pod -- cmd"
+    return afterTarget(args, j + 1, KUBE_V); // old form "kubectl exec pod cmd"
+  }
+  if (name === 'ssh') {
+    // The rest is one command string run by the remote shell: "ssh host 'cd app && rm -rf x'".
+    const rest = afterTarget(args, 0, SSH_V);
+    return rest.length ? { str: rest.join(' ') } : null;
+  }
+  return null;
+}
 
 function baseName(word) {
   const w = String(word).replace(/\\/g, '/');
@@ -189,20 +339,31 @@ const MAX_SEGMENTS = 5000;
 function addSegment(ws, segs, depth) {
   if (depth > 0 && segs.length >= MAX_SEGMENTS) return;
   let i = 0;
+  let envAt = -1; // where the last "env" wrapper was
   // skip VAR=value prefixes and wrappers (and their short flags, e.g. "npx -y")
   while (i < ws.length) {
     const w = ws[i];
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { i++; continue; }
     // "env 2>&1" is env itself (prints everything), not a wrapper around "2>"
-    if (WRAPPERS.has(baseName(w)) && i + 1 < ws.length && !/^([0-9]*|\*|&)[<>]/.test(ws[i + 1])) {
-      i++;
-      while (i < ws.length && /^-/.test(ws[i]) && i + 1 < ws.length) i++;
+    const u = unwrap(ws, i);
+    if (u && u.str != null) {
+      if (depth < 3) segmentsInto(u.str, segs, depth + 1);
+      return;
+    }
+    if (u) {
+      if (baseName(w) === 'env') envAt = i;
+      i = u.next;
       continue;
     }
     if ((baseName(w) === 'pnpm' || baseName(w) === 'yarn') && ws[i + 1] === 'dlx') { i += 2; continue; }
     break;
   }
   const rest = ws.slice(i);
+  // "env FOO=1" (only settings, no command after them) is env itself: it prints the environment.
+  if (envAt >= 0 && rest.every(isRedirect)) {
+    segs.push({ name: 'env', args: ws.slice(envAt + 1) });
+    return;
+  }
   if (!rest.length) return;
   const seg = { name: baseName(rest[0]), args: rest.slice(1) };
   segs.push(seg);
@@ -225,6 +386,15 @@ function addSegment(ws, segs, depth) {
       if (inner.length) addSegment(inner, segs, depth + 1);
     });
   } else {
+    const wrapped = innerCommand(seg.name, seg.args);
+    if (Array.isArray(wrapped)) {
+      if (wrapped.length) addSegment(wrapped, segs, depth + 1);
+      return;
+    }
+    if (wrapped && wrapped.str) {
+      segmentsInto(wrapped.str, segs, depth + 1);
+      return;
+    }
     const inner = shellCommandString(seg.name, seg.args);
     if (inner) segmentsInto(inner, segs, depth + 1);
   }
