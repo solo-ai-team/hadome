@@ -153,9 +153,38 @@ const WRAPPERS = {
   start: {},
 };
 const isRedirect = (w) => /^([0-9]*|\*|&)[<>]/.test(w);
+// How many words a redirection at ws[k] uses: "> out" and "2> err" are 2, "2>/dev/null" and ">out" are 1, not a redirection 0.
+const redirectWidth = (ws, k) => (!isRedirect(ws[k]) ? 0 : /^([0-9]*|\*|&)[<>]+[&|]?$/.test(ws[k]) ? 2 : 1);
+// True when only redirections (and their targets) are left from ws[j] on: "env > out", "env 2>&1".
+function onlyRedirects(ws, j) {
+  while (j < ws.length) {
+    const r = redirectWidth(ws, j);
+    if (!r) return false;
+    j += r;
+  }
+  return true;
+}
+
+// Read one short-option word the way getopt and docker's flag parser do: letters run together ("-it" = -i -t);
+// the first letter that takes a value ends the word, and the rest of the word is its value ("-uroot"), or the next
+// word is ("-iu root"). v = letters that take a value, str = letters whose value is a command string ("env -iS 'cmd'").
+// Returns { width } (words used), or { str } when a command-string option was found (str is null when nothing follows).
+function shortOpt(ws, j, v, str) {
+  const a = ws[j];
+  for (let k = 1; k < a.length; k++) {
+    const f = '-' + a[k];
+    const rest = a.slice(k + 1);
+    if (str && str.includes(f)) {
+      if (rest) return { str: [rest, ...ws.slice(j + 1)].join(' ') };
+      return { str: j + 1 < ws.length ? ws.slice(j + 1).join(' ') : null };
+    }
+    if (v.has(f)) return { width: rest ? 1 : 2 };
+  }
+  return { width: 1 };
+}
 
 // If ws[i] is a wrapper, find where the wrapped command starts. Returns { next } (index of the command),
-// { str } (a command string to split again), or null (not a wrapper, or nothing after it: "env", "env 2>&1", "nice").
+// { str } (a command string to split again), or null (not a wrapper, or nothing after it: "env", "env 2>&1", "env > out", "nice").
 function unwrap(ws, i) {
   const spec = Object.prototype.hasOwnProperty.call(WRAPPERS, baseName(ws[i])) ? WRAPPERS[baseName(ws[i])] : null;
   if (!spec) return null;
@@ -164,23 +193,30 @@ function unwrap(ws, i) {
   let pos = spec.pos || 0;
   let j = i + 1;
   for (;;) {
-    // options
+    // options (and redirections, which may stand anywhere: "env > out cmd")
     while (j < ws.length) {
       const a = ws[j];
+      const r = redirectWidth(ws, j);
+      if (r) { j += r; continue; }
       if (a === '--') { j++; break; }
       if (a === '-') { j++; continue; } // "su - root", "env -"
       if (str.includes(a)) return j + 1 < ws.length ? { str: ws.slice(j + 1).join(' ') } : null;
-      const attached = str.map((s) => (s.startsWith('--') ? s + '=' : s)).find((s) => a.startsWith(s) && a.length > s.length);
-      if (attached) return { str: [a.slice(attached.length), ...ws.slice(j + 1)].join(' ') };
+      if (a.startsWith('--')) {
+        const attached = str.find((s) => s.startsWith('--') && a.startsWith(s + '='));
+        if (attached) return { str: [a.slice(attached.length + 1), ...ws.slice(j + 1)].join(' ') };
+        j += a.includes('=') || !v.has(a) ? 1 : 2;
+        continue;
+      }
       if (!/^-./.test(a)) break;
-      if (a.startsWith('--')) j += a.includes('=') || !v.has(a) ? 1 : 2;
-      else if (v.has(a) || (/^-[A-Za-z]+$/.test(a) && v.has('-' + a.slice(-1)))) j += 2; // "-u root", "-Eu root"
-      else j++; // "-E", "-10", "-oL"
+      const s = shortOpt(ws, j, v, str); // "-u root", "-Eu root", "-uroot", "-iS 'cmd'", "-10", "-oL"
+      if (s.str !== undefined) return s.str == null ? null : { str: s.str };
+      j += s.width;
     }
-    if (pos > 0 && j < ws.length && !isRedirect(ws[j])) { j++; pos--; continue; }
+    while (j < ws.length && redirectWidth(ws, j)) j += redirectWidth(ws, j);
+    if (pos > 0 && j < ws.length) { j++; pos--; continue; }
     break;
   }
-  if (!ws.slice(j).some((w) => !isRedirect(w))) return null;
+  if (onlyRedirects(ws, j)) return null;
   return spec.joinRest ? { str: ws.slice(j).join(' ') } : { next: j };
 }
 
@@ -189,19 +225,30 @@ function unwrap(ws, i) {
 // Returns the words of the inner command, or null.
 const CONTAINER_CLIS = new Set(['docker', 'podman', 'nerdctl']);
 const COMPOSE_CLIS = new Set(['docker-compose', 'podman-compose']);
+// Options that take a separate value, copied from each CLI's --help (test/cli-help/ keeps the copies; the tests compare
+// both ways, so an option missing here or a yes/no option listed here fails the tests).
 const DOCKER_GLOBAL_V = new Set(['-H', '--host', '--context', '-c', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey']);
 const COMPOSE_GLOBAL_V = new Set(['-f', '--file', '-p', '--project-name', '--profile', '--env-file', '--project-directory', '--ansi', '--progress', '--parallel']);
-const DOCKER_EXEC_V = new Set(['-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir', '--detach-keys', '--index']);
+const DOCKER_EXEC_V = new Set(['-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir', '--detach-keys']);
+const COMPOSE_EXEC_V = new Set(['-e', '--env', '-u', '--user', '-w', '--workdir', '--index']);
 const DOCKER_RUN_V = new Set([
-  ...DOCKER_EXEC_V, '-v', '--volume', '-p', '--publish', '--name', '--network', '--net', '--entrypoint', '--mount', '-l', '--label',
-  '--platform', '--pull', '-h', '--hostname', '-m', '--memory', '--cpus', '--add-host', '--dns', '--cap-add', '--cap-drop', '--device',
-  '--gpus', '--ipc', '--pid', '--restart', '--runtime', '--security-opt', '--shm-size', '--tmpfs', '--ulimit', '--volumes-from',
-  '--label-file', '--log-driver', '--log-opt', '--cidfile', '--expose', '--group-add', '--link', '--stop-signal', '--stop-timeout',
-  '--user', '--uts', '--userns', '--cgroupns', '--network-alias', '-a', '--attach', '--env-from-file',
-  '--memory-swap', '--memory-reservation', '--memory-swappiness', '--cpuset-cpus', '--cpuset-mems', '--cpu-shares', '-c', '--cpu-period',
-  '--cpu-quota', '--sysctl', '--ip', '--ip6', '--mac-address', '--dns-search', '--dns-option', '--health-cmd', '--health-interval',
-  '--health-retries', '--health-timeout', '--health-start-period', '--pids-limit', '--oom-score-adj', '--storage-opt', '--isolation',
-  '--cgroup-parent', '--annotation', '--domainname', '--blkio-weight',
+  '-a', '--attach', '--add-host', '--annotation', '--blkio-weight', '--blkio-weight-device', '--cap-add', '--cap-drop', '--cgroup-parent',
+  '--cgroupns', '--cidfile', '--cpu-count', '--cpu-percent', '--cpu-period', '--cpu-quota', '--cpu-rt-period', '--cpu-rt-runtime',
+  '-c', '--cpu-shares', '--cpus', '--cpuset-cpus', '--cpuset-mems', '--detach-keys', '--device', '--device-cgroup-rule',
+  '--device-read-bps', '--device-read-iops', '--device-write-bps', '--device-write-iops', '--dns', '--dns-option', '--dns-search',
+  '--domainname', '--entrypoint', '-e', '--env', '--env-file', '--expose', '--gpus', '--group-add', '--health-cmd', '--health-interval',
+  '--health-retries', '--health-start-interval', '--health-start-period', '--health-timeout', '-h', '--hostname', '--io-maxbandwidth',
+  '--io-maxiops', '--ip', '--ip6', '--ipc', '--isolation', '-l', '--label', '--label-file', '--link', '--link-local-ip', '--log-driver',
+  '--log-opt', '--mac-address', '-m', '--memory', '--memory-reservation', '--memory-swap', '--memory-swappiness', '--mount', '--name',
+  '--network', '--network-alias', '--oom-score-adj', '--pid', '--pids-limit', '--platform', '-p', '--publish', '--pull', '--restart',
+  '--runtime', '--security-opt', '--shm-size', '--stop-signal', '--stop-timeout', '--storage-opt', '--sysctl', '--tmpfs', '--ulimit',
+  '-u', '--user', '--userns', '--uts', '-v', '--volume', '--volume-driver', '--volumes-from', '-w', '--workdir',
+  // accepted but hidden from --help (test/cli-help/docker-run-hidden.txt)
+  '--dns-opt', '--kernel-memory', '--net', '--net-alias',
+]);
+const COMPOSE_RUN_V = new Set([
+  '--cap-add', '--cap-drop', '--entrypoint', '-e', '--env', '--env-from-file', '-l', '--label', '--name', '-p', '--publish', '--pull',
+  '-u', '--user', '-v', '--volume', '-w', '--workdir',
 ]);
 const KUBE_V = new Set([
   '-n', '--namespace', '--context', '--kubeconfig', '--cluster', '--user', '-s', '--server', '--as', '--as-group', '--token',
@@ -214,8 +261,7 @@ function skipOpts(args, j, v) {
   while (j < args.length && /^-./.test(args[j]) && args[j] !== '--') {
     const a = args[j];
     if (a.startsWith('--')) j += a.includes('=') || !v.has(a) ? 1 : 2;
-    else if (v.has(a) || (/^-[A-Za-z]+$/.test(a) && v.has('-' + a.slice(-1)))) j += 2;
-    else j++;
+    else j += shortOpt(args, j, v).width; // "-it", "-u root", "-uroot", "-itu root"
   }
   return j;
 }
@@ -231,23 +277,23 @@ function afterTarget(args, j, v) {
 // "run [opts] <image> <args...>": with "--entrypoint <x>" the container runs "<x> <args...>", not <args>.
 // "--entrypoint ''" clears it, so <args> is the command. A value with spaces is split into words
 // (docker compose does; for plain docker it is the safer reading for a guard).
-function runInner(args, j) {
+function runInner(args, j, v) {
   let ep = null;
-  for (let k = j; k < args.length && /^-./.test(args[k]) && args[k] !== '--'; k++) {
+  for (let k = j; k < args.length && /^-./.test(args[k]) && args[k] !== '--'; ) {
     const a = args[k];
-    if (a === '--entrypoint') { ep = args[k + 1] == null ? '' : String(args[k + 1]); k++; continue; }
-    if (a.startsWith('--entrypoint=')) { ep = a.slice('--entrypoint='.length); continue; }
-    if (a.startsWith('--') ? !a.includes('=') && DOCKER_RUN_V.has(a) : DOCKER_RUN_V.has(a) || (/^-[A-Za-z]+$/.test(a) && DOCKER_RUN_V.has('-' + a.slice(-1)))) k++;
+    if (a === '--entrypoint') { ep = args[k + 1] == null ? '' : String(args[k + 1]); k += 2; continue; }
+    if (a.startsWith('--entrypoint=')) { ep = a.slice('--entrypoint='.length); k++; continue; }
+    k += a.startsWith('--') ? (!a.includes('=') && v.has(a) ? 2 : 1) : shortOpt(args, k, v).width;
   }
-  const rest = afterTarget(args, j, DOCKER_RUN_V);
+  const rest = afterTarget(args, j, v);
   if (ep == null || !ep.trim()) return rest;
   return [...ep.trim().split(/\s+/), ...rest];
 }
 
 function composeInner(args, j) {
   j = skipOpts(args, j, COMPOSE_GLOBAL_V);
-  if (args[j] === 'exec') return afterTarget(args, j + 1, DOCKER_EXEC_V);
-  if (args[j] === 'run') return runInner(args, j + 1);
+  if (args[j] === 'exec') return afterTarget(args, j + 1, COMPOSE_EXEC_V);
+  if (args[j] === 'run') return runInner(args, j + 1, COMPOSE_RUN_V);
   return null;
 }
 
@@ -256,7 +302,7 @@ function innerCommand(name, args) {
     let j = skipOpts(args, 0, DOCKER_GLOBAL_V);
     if (args[j] === 'container') j++;
     if (args[j] === 'exec') return afterTarget(args, j + 1, DOCKER_EXEC_V);
-    if (args[j] === 'run') return runInner(args, j + 1);
+    if (args[j] === 'run') return runInner(args, j + 1, DOCKER_RUN_V);
     if (args[j] === 'compose') return composeInner(args, j + 1);
     return null;
   }
@@ -344,6 +390,8 @@ function addSegment(ws, segs, depth) {
   while (i < ws.length) {
     const w = ws[i];
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { i++; continue; }
+    // a redirection before the command ("> out rm -rf x", "2>/dev/null rm -rf x") is not the command
+    if (redirectWidth(ws, i)) { i += redirectWidth(ws, i); continue; }
     // "env 2>&1" is env itself (prints everything), not a wrapper around "2>"
     const u = unwrap(ws, i);
     if (u && u.str != null) {
@@ -360,7 +408,7 @@ function addSegment(ws, segs, depth) {
   }
   const rest = ws.slice(i);
   // "env FOO=1" (only settings, no command after them) is env itself: it prints the environment.
-  if (envAt >= 0 && rest.every(isRedirect)) {
+  if (envAt >= 0 && onlyRedirects(rest, 0)) {
     segs.push({ name: 'env', args: ws.slice(envAt + 1) });
     return;
   }
@@ -447,4 +495,14 @@ module.exports = {
   segments,
   baseName,
   isEnvFile,
+  // value-taking option lists, for the tests that compare them with the CLIs' --help (test/cli-help/)
+  VALUE_OPTIONS: {
+    docker: DOCKER_GLOBAL_V,
+    'docker run': DOCKER_RUN_V,
+    'docker exec': DOCKER_EXEC_V,
+    'docker compose': COMPOSE_GLOBAL_V,
+    'docker compose run': COMPOSE_RUN_V,
+    'docker compose exec': COMPOSE_EXEC_V,
+    env: new Set([...WRAPPERS.env.v, ...WRAPPERS.env.str]),
+  },
 };

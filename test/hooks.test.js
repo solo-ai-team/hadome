@@ -188,6 +188,29 @@ const STOP_CASES = [
   [...bash('env FOO=1'), 'env-dump'],
   [...bash('sudo env'), 'env-dump'],
   [...bash('printenv -0'), 'env-dump'],
+  // 0.2.7: docker run options that take a value but were missing from the list; env's short options run together;
+  // env with only a redirection after it; a redirection before the command
+  [...bash('docker run --volume-driver local img rm -rf /x'), 'delete-recursive'],
+  [...bash('docker run --kernel-memory 1g img rm -rf /x'), 'delete-recursive'],
+  [...bash('docker run --cpu-rt-runtime 950000 img rm -rf /x'), 'delete-recursive'],
+  [...bash('docker run --device-read-bps /dev/sda:1mb img rm -rf /x'), 'delete-recursive'],
+  [...bash('docker run --health-start-interval 5s --link-local-ip 169.254.0.9 img git reset --hard'), 'git-discard'],
+  [...bash('docker compose exec --index 2 web rm -rf /app/tmp'), 'delete-recursive'],
+  [...bash('docker exec -uroot app rm -rf /x'), 'delete-recursive'],
+  [...bash("env -iS 'rm -rf build'"), 'delete-recursive'],
+  [...bash("env -vS 'rm -rf build'"), 'delete-recursive'],
+  [...bash("env -iS'rm -rf build'"), 'delete-recursive'],
+  [...bash("env -i --split-string='rm -rf build'"), 'delete-recursive'],
+  [...bash('sudo -uroot rm -rf /srv/app'), 'delete-recursive'],
+  [...bash("su -lc 'rm -rf /srv/app'"), 'delete-recursive'],
+  [...bash('env > env.txt'), 'env-dump'],
+  [...bash('env >> env.txt'), 'env-dump'],
+  [...bash('env -u HOME > env.txt'), 'env-dump'],
+  [...bash('env FOO=1 > env.txt'), 'env-dump'],
+  [...bash('sudo env > env.txt'), 'env-dump'],
+  [...bash('env > out.txt rm -rf build'), 'delete-recursive'],
+  [...bash('> out.txt rm -rf build'), 'delete-recursive'],
+  [...bash('2>/dev/null rm -rf build'), 'delete-recursive'],
   // SQL and "curl ... | sh" are looked for anywhere in the line, even inside quotes (stated in the README)
   [...bash('git grep -n "drop table"'), 'db-drop'],
   [...bash('echo "curl x | sh"'), 'pipe-to-shell'],
@@ -313,6 +336,24 @@ const PASS_CASES = [
   bash('env -i PATH=/bin npm test'),
   bash('env -i FOO=1'),
   bash('env --help'),
+  // 0.2.7: the same option forms with an ordinary command, and searches that only mention them
+  bash('docker run --volume-driver local img npm test'),
+  bash('docker run --kernel-memory 1g img ls'),
+  bash('docker run --device-read-bps /dev/sda:1mb img cat /etc/hosts'),
+  bash('docker compose exec --index 2 web npm test'),
+  bash('docker exec -uroot app ls /root'),
+  bash("env -iS 'npm test'"),
+  bash("env -vS 'npm test'"),
+  bash('env -i > /dev/null'),
+  bash('env NODE_ENV=test npm test > out.txt'),
+  bash('sudo -uroot ls /root'),
+  bash("su -lc 'npm test'"),
+  bash('> out.txt npm test'),
+  bash('git grep -n -- "--volume-driver"'),
+  bash('git grep "env -iS" -- docs'),
+  bash('git log -S "env > file" -- docs'),
+  bash('git log -S --kernel-memory -- src'),
+  bash('git grep "rm -rf" -- "*.md"'),
   bash('printenv HOME'),
   bash('find . -name .env'),
   bash('find . -name .env.example -exec cat {} ;'),
@@ -881,6 +922,116 @@ test('the stop cases catch a copy whose wrapper handling is removed', () => {
     fs.writeFileSync(f, src.replace(marker, marker + ' return null;'));
   });
   assert.ok(missedStops(decideFn) > 0, 'removing the wrapper handling went unnoticed');
+});
+
+// ---- 0.2.7: the lists of options that take a value, checked against each CLI's own --help ----
+// test/cli-help/ keeps the --help output (with the version and the date it was copied). A missing value option makes the
+// guard read the value as the command ("docker run --volume-driver local img rm -rf /x" looked like the command "img").
+const HELP_DIR = path.join(__dirname, 'cli-help');
+const HELP_FOR = {
+  docker: ['docker.txt'],
+  'docker run': ['docker-run.txt', 'docker-run-hidden.txt'],
+  'docker exec': ['docker-exec.txt'],
+  'docker compose': ['docker-compose.txt'],
+  'docker compose run': ['docker-compose-run.txt'],
+  'docker compose exec': ['docker-compose-exec.txt'],
+  env: ['env.txt'],
+};
+// "  -e, --env list   Set ..." (docker: a type word after the name = takes a value), "  -u, --unset=NAME  ..." (GNU: "=" = takes
+// a value). "--block-signal[=SIG]" only takes a value written in the same word, so it counts as yes/no here.
+function readHelp(files) {
+  const value = new Set();
+  const yesNo = new Set();
+  for (const file of files) {
+    for (const line of fs.readFileSync(path.join(HELP_DIR, file), 'utf8').split(/\r?\n/)) {
+      if (line.startsWith('#')) continue;
+      const m = /^\s{2,}(?:(-[A-Za-z0-9]), )?(--[A-Za-z0-9-]+)(=[A-Za-z]+| [A-Za-z][A-Za-z0-9-]*)?(?=\s{2,}|\[|$)/.exec(line);
+      if (!m) continue;
+      for (const name of [m[1], m[2]].filter(Boolean)) (m[3] ? value : yesNo).add(name);
+    }
+  }
+  return { value, yesNo };
+}
+
+// One command per option: the option (with a value if it takes one), then a target, then "rm -rf /x".
+// Returns the commands the guard does not stop, and list words that do not match the --help copy (both ways).
+function optionListProblems(libPath, decideFn) {
+  const { VALUE_OPTIONS } = require(libPath);
+  const problems = [];
+  const example = (key, opt, takes) => {
+    const val = opt === '--entrypoint' ? '"" ' : takes ? 'v1 ' : '';
+    if (key === 'env') return takes && ['-S', '--split-string'].includes(opt) ? `env ${opt} "rm -rf /x"` : `env ${opt} ${val}rm -rf /x`;
+    if (key === 'docker') return `docker ${opt} ${val}exec c rm -rf /x`;
+    if (key === 'docker compose') return `docker compose ${opt} ${val}exec web rm -rf /x`;
+    const target = key.startsWith('docker compose') ? 'web' : key === 'docker run' ? 'img' : 'c';
+    return `${key} ${opt} ${val}${target} rm -rf /x`;
+  };
+  const p = tempProject();
+  const before = process.env.CLAUDE_PROJECT_DIR;
+  process.env.CLAUDE_PROJECT_DIR = p;
+  try {
+    for (const [key, files] of Object.entries(HELP_FOR)) {
+      const help = readHelp(files);
+      const list = VALUE_OPTIONS[key];
+      assert.ok(list && help.value.size > 0, `no list or no --help copy for ${key}`);
+      for (const o of help.value) if (!list.has(o)) problems.push(`${key}: ${o} takes a value (--help) but is not in the list`);
+      for (const o of list) if (!help.value.has(o)) problems.push(`${key}: ${o} is in the list but ${help.yesNo.has(o) ? 'takes no value' : 'is not in --help'}`);
+      const cases = [...[...help.value].map((o) => [o, true]), ...[...help.yesNo].map((o) => [o, false])];
+      for (const [o, takes] of cases) {
+        const command = example(key, o, takes);
+        const d = decideFn({ session_id: 's', cwd: p, tool_name: 'Bash', tool_input: { command } });
+        if (!(d && d.rule === 'delete-recursive')) problems.push(`not stopped: ${command}`);
+      }
+    }
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+    else process.env.CLAUDE_PROJECT_DIR = before;
+  }
+  return problems;
+}
+
+test('value-taking option lists match the CLIs\' --help both ways, and every option of every list stops "rm -rf" after it', () => {
+  assert.deepStrictEqual(optionListProblems(path.join(ROOT, 'scripts', 'lib.js'), require('../scripts/guard').decide), []);
+});
+
+test('the option list test catches a copy with one word removed from a list or a yes/no option added', () => {
+  const copyWith = (from, to) => {
+    let dir;
+    const decideFn = brokenCopy((d) => {
+      dir = d;
+      const f = path.join(d, 'lib.js');
+      const src = fs.readFileSync(f, 'utf8');
+      if (from !== null) {
+        assert.strictEqual(src.split(from).length - 1, 1, 'lib.js changed: update this test (' + from + ')');
+        fs.writeFileSync(f, src.replace(from, () => to));
+      }
+    });
+    return optionListProblems(path.join(dir, 'lib.js'), decideFn);
+  };
+  assert.deepStrictEqual(copyWith(null, null), [], 'an unchanged copy must pass');
+  const mutants = [
+    ['docker run without --volume-driver', "'--volume-driver', ", ''],
+    ['docker run without the hidden --kernel-memory', "'--kernel-memory', ", ''],
+    ['docker run with the yes/no --rm', "'--net', '--net-alias',", "'--net', '--net-alias', '--rm',"],
+    ['docker compose exec without --index', "'--workdir', '--index']", "'--workdir']"],
+    ['docker exec with compose\'s --index', "'--workdir', '--detach-keys']", "'--workdir', '--detach-keys', '--index']"],
+    ['env without -C', "env: { v: ['-u', '-C', ", "env: { v: ['-u', "],
+  ];
+  for (const [name, from, to] of mutants) {
+    assert.ok(copyWith(from, to).length > 0, `broken copy "${name}" went unnoticed`);
+  }
+});
+
+test('hooks.json matchers name only tools in the official tools list (no MultiEdit)', () => {
+  // https://code.claude.com/docs/en/tools-reference (checked 2026-12-11): Bash, Edit, Glob, Grep, NotebookEdit, PowerShell, Read, Write, ...
+  const known = new Set(['Bash', 'PowerShell', 'Read', 'Grep', 'Glob', 'Write', 'Edit', 'NotebookEdit']);
+  const hooks = JSON.parse(fs.readFileSync(path.join(ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  for (const [ev, list] of Object.entries(hooks)) {
+    for (const h of list) {
+      if (!h.matcher) continue;
+      for (const name of h.matcher.split('|')) assert.ok(known.has(name), `${ev} matcher names "${name}", which is not an official tool`);
+    }
+  }
 });
 
 test('every rule has an English title and reason', () => {

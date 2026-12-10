@@ -9,7 +9,7 @@
 const path = require('path');
 const { readStdinJson, projectDir, appendEvent } = require('./lib');
 
-const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 
 function main() {

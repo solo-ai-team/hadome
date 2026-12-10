@@ -74,7 +74,7 @@ function decide(input) {
   const allow = loadAllow(project);
   const m = MSG[allow.lang] || MSG.ja;
 
-  if (['Write', 'Edit', 'MultiEdit'].includes(tool) && /(^|[\\/])\.hadome[\\/]allow\.json$/i.test(filePath)) {
+  if (['Write', 'Edit'].includes(tool) && /(^|[\\/])\.hadome[\\/]allow\.json$/i.test(filePath)) {
     return { decision: 'ask', rule: 'allow-edit', reason: m.allowEdit };
   }
 

@@ -1,0 +1,12 @@
+# docker run: options that docker accepts but hides from "docker run --help" (so docker-run.txt does not show them)
+# source: https://raw.githubusercontent.com/docker/cli/master/cli/command/container/opts.go (fetched 2026-12-11)
+#   flags.Var(&copts.dnsOptions, "dns-opt", ...)        and flags.MarkHidden("dns-opt")
+#   flags.Var(&copts.netMode, "net", ...)               and flags.MarkHidden("net")
+#   flags.Var(&copts.aliases, "net-alias", ...)         and flags.MarkHidden("net-alias")
+#   flags.Var(&stub, "kernel-memory", ...)              and flags.MarkDeprecated("kernel-memory", ...)
+# The lines below use the same shape as --help so the test reads them the same way.
+Options:
+      --dns-opt list                     Set DNS options
+      --kernel-memory bytes              Kernel memory limit (deprecated)
+      --net network                      Connect a container to a network
+      --net-alias list                   Add network-scoped alias for the container
