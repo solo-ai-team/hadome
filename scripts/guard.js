@@ -32,6 +32,11 @@ const MSG = {
   ja: {
     allowEdit: '[hadome] 止める仕組みの許可リスト（.hadome/allow.json）を書き換えようとしています。あなたが決めた変更かを確かめてから許可してください。',
     broken: `（${DATA_DIR_NAME}/${ALLOW_FILE} が JSON として読めないため、許可リストは使っていません）`,
+    unreadable:
+      '[hadome] 止めました：命令を読み切れません（$( などの入れ子が深すぎます）\n' +
+      '理由：中身を確かめられない命令は、通さずに止めます。\n' +
+      'AI へ：この命令は実行せず、もっと短い形に書き直すか、何をしたいかを利用者に日本語で説明して判断を仰いでください。\n' +
+      '利用者へ：必要な操作なら、あなた自身がターミナルで実行してください。',
     how: (id, command) => {
       const c = copyable(command);
       return (
@@ -51,6 +56,11 @@ const MSG = {
   en: {
     allowEdit: "[hadome] Something is trying to change hadome's allow list (.hadome/allow.json). Allow it only if this is a change you decided on.",
     broken: ` (${DATA_DIR_NAME}/${ALLOW_FILE} is not valid JSON, so the allow list is not being used.)`,
+    unreadable:
+      '[hadome] Stopped: this command cannot be read to the end ("$(" or similar nested too deep)\n' +
+      'Why: a command whose content cannot be checked is stopped, not let through.\n' +
+      'To the AI: do not run this. Write it in a shorter form, or explain to the user what you want to do and ask them to decide.\n' +
+      'To the user: if you really need this, run it yourself in your terminal.',
     how: (id, command) => {
       const c = copyable(command);
       return (
@@ -81,6 +91,10 @@ function escapeRegExp(s) {
 }
 function excused(rule, ctx, allowed) {
   if (!ctx.command) return Boolean(ctx.filePath) && allowed.some((c) => ctx.filePath.includes(c));
+  // $(...), `...` and <(...) put their output into the line, where it can join the allowed text
+  // (eval "rm -rf x" $(echo src) runs "rm -rf x src"), so a line with one never uses the allow list.
+  // 0.2.10: the same for a line joined with "\<newline>" and for $'...' (its text is decoded before it runs).
+  if (/\$\(|`|[<>]\(|\\\r?\n|\$'/.test(ctx.command)) return false;
   let rest = ctx.command;
   for (const raw of allowed) {
     const c = raw.trim();
@@ -92,15 +106,51 @@ function excused(rule, ctx, allowed) {
     // (the quoted word must stand alone: "rm -rf x"' src' runs "rm -rf x src", so nothing may touch the quotes)
     rest = rest.replace(
       new RegExp('(^|[\\s;&|()])(["\'`])\\s*' + e + '\\s*\\2(?=$|[\\s;&|()])', 'g'),
-      (m, pre, q) => pre + q + 'true' + q
+      (m, pre, q) => pre + q + ALLOWED_MARK + q
     );
   }
   if (rest === ctx.command) return false;
   try {
-    return !rule.check({ ...ctx, command: rest, segs: segments(rest) });
+    const segs = segments(rest);
+    if (!quotedStandsAlone(segs)) return false;
+    return !rule.check({ ...ctx, command: rest, segs });
   } catch {
     return false; // when unsure, keep stopping
   }
+}
+
+// 0.2.9: a quoted allowed command is let through only when it is run on its own. Commands that join their words into one
+// command line (eval, iex, "echo ... | sh", ssh, pwsh -Command, cmd /c) would run "rm -rf x" plus whatever is next to it:
+// with "rm -rf dist" allowed, `eval "rm -rf dist" src` runs "rm -rf dist src" and `eval xargs "rm -rf dist"` runs xargs.
+// So the quoted text (replaced by ALLOWED_MARK) must come out as a command with nothing after it, and may stand inside
+// another command only as the last word of a string runner (bash -c "…", echo "…" | sh, iex ("…"), ssh host "…").
+const ALLOWED_MARK = 'hadome-allowed-command';
+const STRING_SOURCES = new Set(['echo', 'printf', 'write-output', 'write', 'iex', 'invoke-expression', 'ssh']);
+const JOINING_SHELLS = new Set(['pwsh', 'powershell', 'cmd']);
+const COMMAND_FLAG = /^(-[A-Za-z]*c|--command|-command|\/[ck])$/i;
+function quotedStandsAlone(segs) {
+  for (const { name, args } of segs) {
+    if (name === ALLOWED_MARK) {
+      if (args.length) return false; // "rm -rf dist src"
+      continue;
+    }
+    const k = args.indexOf(ALLOWED_MARK);
+    if (k < 0) continue;
+    if (args.indexOf(ALLOWED_MARK, k + 1) >= 0) return false;
+    const last = k === args.length - 1;
+    if (k > 0 && COMMAND_FLAG.test(args[k - 1])) {
+      if (JOINING_SHELLS.has(name) && !last) return false; // pwsh -Command "…" more
+      continue; // bash -c "…" (later words are $0 $1, not part of the command), docker exec c sh -c "…"
+    }
+    if (k > 0 && args[k - 1] === '<<<' && last) continue; // bash <<< "…"
+    if (STRING_SOURCES.has(name) && last) {
+      // echo/printf/iex: the text must be their only word ("echo xargs 'rm -rf dist' | sh" runs xargs)
+      if (name !== 'ssh' && args.slice(0, k).some((a) => !a.startsWith('-') && !COMMAND_FLAG.test(a))) return false;
+      continue; // ssh host "…": the remote command is split again and checked as its own segment
+    }
+    return false; // xargs "…", find -exec "…" {} +, and anything else
+  }
+  return true;
 }
 
 // The command itself, as a JSON string, when it is short enough to copy into allow.json; otherwise null.
@@ -116,10 +166,18 @@ function decide(input) {
   const ti = input.tool_input || {};
   const command = typeof ti.command === 'string' ? ti.command : '';
   const filePath = typeof ti.file_path === 'string' ? ti.file_path : '';
+  // 0.2.10: a line that cannot be read (for example "$(" nested thousands of times) is stopped, not let through.
+  let segs = [];
+  let unreadable = false;
+  try {
+    segs = command ? segments(command) : [];
+  } catch {
+    unreadable = true;
+  }
   const ctx = {
     tool,
     command,
-    segs: command ? segments(command) : [],
+    segs,
     filePath,
     searchPath: typeof ti.path === 'string' ? ti.path : '',
     searchGlob: typeof ti.glob === 'string' ? ti.glob : '',
@@ -133,6 +191,7 @@ function decide(input) {
   if (['Write', 'Edit'].includes(tool) && /(^|[\\/])\.hadome[\\/]allow\.json$/i.test(filePath)) {
     return { decision: 'ask', rule: 'allow-edit', reason: m.allowEdit };
   }
+  if (unreadable) return { decision: allow.mode, rule: 'unreadable', reason: m.unreadable };
 
   for (const rule of RULES) {
     if (allow.off.includes(rule.id)) continue;

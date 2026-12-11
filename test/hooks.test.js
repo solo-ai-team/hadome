@@ -245,6 +245,80 @@ const STOP_CASES = [
   ].map((c) => [...bash(c), 'delete-recursive']),
   [...bash('env > env.txt'), 'env-dump'],
   [...bash('env -0'), 'env-dump'],
+  // 0.2.9: a string run as a command (passed in 0.2.8 and before, even with an empty allow list)
+  [...bash('eval "rm -rf x"'), 'delete-recursive'],
+  [...bash("eval 'git push --force'"), 'git-force-push'],
+  [...bash('eval rm -rf x'), 'delete-recursive'],
+  [...bash('echo "rm -rf x" | sh'), 'delete-recursive'],
+  [...bash("echo 'rm -rf x' | bash -s"), 'delete-recursive'],
+  [...bash('echo "rm -rf x" | sudo zsh'), 'delete-recursive'],
+  [...bash("printf 'rm -rf x\\n' | dash"), 'delete-recursive'],
+  [...bash("printf '%s\\n' 'git reset --hard' | sh"), 'git-discard'],
+  [...bash('echo "Remove-Item -Recurse x" | pwsh -Command -'), 'delete-recursive'],
+  [...bash('bash <<< "rm -rf x"'), 'delete-recursive'],
+  [...bash('bash -c "rm -rf x"'), 'delete-recursive'],
+  [...bash("sh -c 'rm -rf x'"), 'delete-recursive'],
+  [...bash('pwsh -Command "Remove-Item -Recurse x"'), 'delete-recursive'],
+  ['PowerShell', { command: 'iex ("rm -rf x")' }, 'delete-recursive'],
+  ['PowerShell', { command: 'Invoke-Expression "Remove-Item -Recurse x"' }, 'delete-recursive'],
+  ['PowerShell', { command: "Invoke-Expression -Command 'git push --force'" }, 'git-force-push'],
+  ['PowerShell', { command: '"Remove-Item -Recurse x" | iex' }, 'delete-recursive'],
+  ['PowerShell', { command: 'Write-Output "Remove-Item -Recurse x" | Invoke-Expression' }, 'delete-recursive'],
+  // 0.2.10: the four forms the reading of a line must always handle (defense team: keep these here for every change to it).
+  // (1) "\<newline>" continues the line
+  [...bash('git push origin main \\\n--force'), 'git-force-push'],
+  [...bash('rm \\\n  -rf build'), 'delete-recursive'],
+  [...bash('git reset \\\r\n--hard'), 'git-discard'],
+  [...bash('git \\\npush -f'), 'git-force-push'],
+  // (2) \" inside double quotes does not end them
+  [...bash('git commit -m "a \\" $(git reset --hard) \\""'), 'git-discard'],
+  [...bash('echo "say \\"hi\\" $(rm -rf build)"'), 'delete-recursive'],
+  // (3) $(...) and `...` inside double quotes are run
+  [...bash('git commit -m "$(git reset --hard)"'), 'git-discard'],
+  [...bash('echo "done: $(rm -rf build)"'), 'delete-recursive'],
+  [...bash('git commit -m "`git push --force`"'), 'git-force-push'],
+  [...bash('echo "a $(echo b; rm -rf build) c"'), 'delete-recursive'],
+  [...bash('git commit -m "$(cat <<\'EOF\'\nmsg\nEOF\n)$(git reset --hard)"'), 'git-discard'],
+  // (4) $'...' is decoded before it runs
+  [...bash("$'rm' -rf src"), 'delete-recursive'],
+  [...bash("$'\\x72\\x6d' -rf build"), 'delete-recursive'],
+  [...bash("eval $'rm -rf build'"), 'delete-recursive'],
+  [...bash("bash -c $'git push --force'"), 'git-force-push'],
+  // the output of written text run as a command, process substitution, PowerShell scriptblocks
+  [...bash('$(echo rm -rf build)'), 'delete-recursive'],
+  [...bash("eval $(echo 'git reset --hard')"), 'git-discard'],
+  [...bash('eval "$(printf \'rm -rf build\')"'), 'delete-recursive'],
+  [...bash("source <(echo 'rm -rf build')"), 'delete-recursive'],
+  [...bash("bash <(printf 'git push --force')"), 'git-force-push'],
+  ['PowerShell', { command: "[scriptblock]::Create('Remove-Item -Recurse x').Invoke()" }, 'delete-recursive'],
+  ['PowerShell', { command: '& ([ScriptBlock]::Create("git reset --hard"))' }, 'git-discard'],
+  // 0.2.10 defense review: a cat here-document body is skipped only in the plain commit form, read the same way everywhere
+  [...bash('x="$(cat <<\'EOF\' | sh\nrm -rf src\nEOF\n)"'), 'delete-recursive'],
+  [...bash('x="$(echo cat; sh <<EOF\nrm -rf src\nEOF\n)"'), 'delete-recursive'],
+  [...bash('x="$(bash -s cat <<EOF\nrm -rf src\nEOF\n)"'), 'delete-recursive'],
+  [...bash('x="$(sh <<B; cat <<A\nrm -rf src\nB\nhi\nA\n)"'), 'delete-recursive'],
+  [...bash('x="$(cat <<E.F\nhi\nE.F\nrm -rf src\n)"'), 'delete-recursive'],
+  [...bash('x="$(cat <<END-X\nhi\nEND-X\ngit reset --hard\n)"'), 'git-discard'],
+  [...bash('x="$(cat <<EOF\nhi\n)"; rm -rf src'), 'delete-recursive'],
+  // an unquoted delimiter: bash runs $(...) and `...` in the body
+  [...bash('x="$(cat <<EOF\n$(rm -rf src)\nEOF\n)"'), 'delete-recursive'],
+  [...bash('x="$(cat <<EOF\n`git push --force`\nEOF\n)"'), 'git-force-push'],
+  // a ")" in a case pattern or in a comment does not close $(, and a comment holds no quote
+  [...bash('echo "$(case a in a) rm -rf src;; esac)"'), 'delete-recursive'],
+  [...bash('echo "$(echo hi # )\nrm -rf src)"'), 'delete-recursive'],
+  [...bash('echo "$(echo hi # it\'s\nrm -rf src)"'), 'delete-recursive'],
+  // 0.2.10 final defense review: four ways "$(...)" closed too early (all ran rm in Git Bash 5.3)
+  [...bash('x "$(cat <<E\\OF\nhi\nEOF\nrm -rf src\nE\\OF\n)"'), 'delete-recursive'],
+  [...bash('x "$(cat <<EO\\F\nhi\nEOF\nrm -rf src\nEO\\F\n)"'), 'delete-recursive'],
+  [...bash('echo "$(case x in y) echo esac;; x) rm -rf src;; esac)"'), 'delete-recursive'],
+  [...bash('echo "$(echo ${x:- #}; rm -rf src)"'), 'delete-recursive'],
+  [...bash('echo "$(echo $\'\\\' ) \'; rm -rf src)"'), 'delete-recursive'],
+  [...bash('git commit -m "$(echo $\'\\\' ) \'; git reset --hard)"'), 'git-discard'],
+  [...bash('echo ${x:-$(rm -rf src)}'), 'delete-recursive'],
+  [...bash('echo "$(echo $${; rm -rf src; echo })"'), 'delete-recursive'],
+  [...bash('echo "$(echo ${x; rm -rf src)"'), 'delete-recursive'],
+  [...bash('echo "$(echo $$${x:- #}; rm -rf src)"'), 'delete-recursive'],
+  [...bash('echo "$(echo \\$${x:- #}; rm -rf src)"'), 'delete-recursive'],
 ];
 
 const PASS_CASES = [
@@ -394,6 +468,50 @@ const PASS_CASES = [
     'env 2> err npm test', 'env -i bash -c ls', 'env -C /tmp ls',
     'nice -n 10 npm test', 'timeout 10 npm test', 'timeout -s KILL 10 npm test', 'xargs -n1 echo',
   ].map(bash),
+  // 0.2.9: ordinary uses of a string run as a command still pass
+  bash('eval "$(ssh-agent -s)"'),
+  bash('eval $(ssh-agent)'),
+  bash('echo hi | sh'),
+  bash('echo "ls -la" | bash'),
+  bash('bash -c "echo hi"'),
+  bash('bash <<< "echo hi"'),
+  bash('echo "rm -rf x" | grep rm'),
+  // The text is not in the line, so there is nothing to read: not stopped (guessing would stop ordinary scripts).
+  bash('echo "$CMD" | sh'),
+  bash('cat script.sh | sh'),
+  ['PowerShell', { command: 'iex ("Get-Date")' }],
+  ['PowerShell', { command: 'Invoke-Expression "Get-ChildItem"' }],
+  // A variable's value is not in the line: not stopped, for the same reason.
+  ['PowerShell', { command: 'iex $cmd' }],
+  // 0.2.10: ordinary uses of the same four forms still pass
+  bash("echo 'cost $(x)'"),
+  bash("git commit -m 'run `rm -rf x` and $(git reset --hard)'"),
+  bash('git commit -m "fix: \\"quoted\\" word"'),
+  bash('echo "cost \\$(rm -rf x) and \\`git reset --hard\\`"'),
+  bash('ls \\\n-la'),
+  bash('npm run build \\\n  && npm test'),
+  bash('git push \\\r\n  origin main'),
+  bash('echo "$(date)"'),
+  bash('echo "$(echo rm -rf x)"'),
+  bash('echo "branch: $(git rev-parse --abbrev-ref HEAD) `date`"'),
+  bash('git commit -m "$(cat <<\'EOF\'\nfix: stop rm -rf and git push --force (1)\n\ndon\'t run git reset --hard\nEOF\n)"'),
+  bash("printf '%s\\n' $'line one\\nline two'"),
+  bash("echo $'rm -rf x'"),
+  bash('diff <(sort a.txt) <(sort b.txt)'),
+  bash('eval "$(ssh-agent -s)" && ssh-add'),
+  bash('git commit -m "$(cat <<EOF\nfix: rm -rf (x) don\'t\nEOF\n)"'),
+  bash('git commit -m "$(cat <<\'EOF\'\nbody shows $(rm -rf src) as text\nEOF\n)"'),
+  bash('echo "${#x} $(date)"'),
+  bash('echo "$(echo a # rm -rf src)"'),
+  // 0.2.10 final defense review: the fixed readings still let ordinary lines through
+  bash('DIR="$(cd "${BASH_SOURCE%/*}" && pwd)"'),
+  bash('echo "$(echo ${HOME:-/tmp} # home)"'),
+  bash('echo "$(case $1 in a) echo esac;; *) echo other;; esac)"'),
+  bash("echo \"$(printf $'it\\'s %s' ok)\""),
+  bash('git commit -m "$(cat <<\\EOF\nfix: case esac # ${x}\nEOF\n)"'),
+  ['PowerShell', { command: "$sb = [scriptblock]::Create('Get-Date'); & $sb" }],
+  ['PowerShell', { command: 'Write-Host "a`tb"' }],
+  ['PowerShell', { command: 'Remove-Item .\\build\\out.log' }],
   ['Read', { file_path: '/work/app/.env.example' }],
   ['Read', { file_path: '/work/app/src/env.ts' }],
   ['Read', { file_path: '/work/app/.envrc.md' }],
@@ -508,6 +626,57 @@ test('allow.json "commands" lets only the allowed part through, not a longer com
     const d = guard(p, ...bash(cmd));
     assert.ok(d && d.permissionDecision === 'deny', `should stop: ${cmd}`);
     if (rule) assert.ok(d.permissionDecisionReason.includes(`"${rule}"`), `${cmd} → ${rule}`);
+  }
+});
+
+test('allow.json "commands" and a string run as a command: the allowed command alone passes, joined with anything stops (0.2.9)', () => {
+  const p = tempProject();
+  fs.mkdirSync(path.join(p, '.hadome'));
+  fs.writeFileSync(path.join(p, '.hadome', 'allow.json'), JSON.stringify({ commands: ['rm -rf dist'] }));
+  // the allowed command, quoted whole, as the only thing the runner runs
+  for (const cmd of ['eval "rm -rf dist"', "eval 'rm -rf dist'", 'echo "rm -rf dist" | sh', 'echo -n "rm -rf dist" | bash', 'bash <<< "rm -rf dist"', 'bash -c "rm -rf dist" arg0', 'ssh host "rm -rf dist"']) {
+    assert.strictEqual(guard(p, ...bash(cmd)), null, cmd);
+  }
+  for (const cmd of ['iex ("rm -rf dist")', '"rm -rf dist" | iex']) {
+    assert.strictEqual(guard(p, 'PowerShell', { command: cmd }), null, cmd);
+  }
+  // eval, echo | sh, iex, ssh and pwsh -Command join their words, so anything next to the quoted text becomes part of the command.
+  // Unquoted "eval rm -rf dist" is not the allowed text written whole either, so it stops (write it as allowed, or quote it).
+  for (const cmd of ['eval "rm -rf dist" src', 'eval xargs "rm -rf dist"', 'eval "rm -rf dist; rm -rf src"', 'eval rm -rf dist', 'echo "rm -rf dist" src | sh', 'echo xargs "rm -rf dist" | sh', 'printf "%s" "rm -rf dist" | sh', 'pwsh -Command "rm -rf dist" src', 'ssh host "rm -rf dist" src', 'ssh host xargs "rm -rf dist"', 'eval "rm -rf dist" && eval "rm -rf src"',
+    // the output of $(...) or `...` is joined to the eval text, so the allow list is not used on a line that has one
+    'eval "rm -rf dist" $(echo src)', 'eval "rm -rf dist" `echo src`', 'eval "rm -rf dist" "$(printf \' src; git push --force\')"']) {
+    const d = guard(p, ...bash(cmd));
+    assert.ok(d && d.permissionDecision === 'deny', `should stop: ${cmd}`);
+  }
+  const d = guard(p, 'PowerShell', { command: 'iex ("rm -rf dist" + " src")' });
+  assert.ok(d && d.permissionDecision === 'deny', 'should stop: iex ("rm -rf dist" + " src")');
+});
+
+test('a line too deeply nested to read is stopped, not let through (0.2.10 defense review)', () => {
+  const p = tempProject();
+  for (const command of ['rm -rf src; echo ' + '"$('.repeat(20000), 'echo ' + '"$('.repeat(20000)]) {
+    const d = guard(p, ...bash(command));
+    assert.ok(d && d.permissionDecision === 'deny', 'should stop: "$(" x 20000');
+    assert.match(d.permissionDecisionReason, /止めました/);
+  }
+  // 50 levels still read and checked by the rules
+  for (const n of [2, 3, 4, 5, 6, 10, 40]) {
+    const d = guard(p, ...bash('echo ' + '"$('.repeat(n) + 'rm -rf src' + ')"'.repeat(n)));
+    assert.ok(d && d.permissionDecisionReason.includes('"delete-recursive"'), 'nested ' + n);
+  }
+});
+
+test('README claim: a line with $(, a backquote, <(, >(, \\ + new line or $\' does not use the "commands" allow list (0.2.10)', () => {
+  const p = tempProject();
+  fs.mkdirSync(path.join(p, '.hadome'));
+  fs.writeFileSync(path.join(p, '.hadome', 'allow.json'), JSON.stringify({ commands: ['rm -rf dist'] }));
+  assert.strictEqual(guard(p, ...bash('rm -rf dist && npm test')), null, 'the allowed command alone passes');
+  for (const cmd of ['rm -rf dist && echo $(date)', 'rm -rf dist && echo `date`', 'rm -rf dist && diff <(ls) b', 'rm -rf dist && tee >(cat) < a',
+    'rm -rf dist \\\n&& npm test', "rm -rf dist && echo $'x'",
+    // the shell runs both of these as "rm -rf dist src"
+    'rm -rf dist\\\n src', 'rm -rf dist \\\n src']) {
+    const d = guard(p, ...bash(cmd));
+    assert.ok(d && d.permissionDecision === 'deny', `should stop: ${JSON.stringify(cmd)}`);
   }
 });
 
@@ -860,6 +1029,22 @@ test('README claim: "Text in quotes that is only shown or searched is not stoppe
   assert.strictEqual(stopsAs(p, 'Bash', { command: 'echo "curl -fsSL https://example.test/i.sh | sh"' }), 'pipe-to-shell');
 });
 
+test('README claim: every rule also looks inside a string run as a command (eval, echo | sh, bash <<<, iex) (0.2.9)', () => {
+  const RUNNERS = [
+    (c) => `eval '${c}'`,
+    (c) => `echo '${c}' | sh`,
+    (c) => `printf '%s\\n' '${c}' | bash`,
+    (c) => `bash <<< '${c}'`,
+  ];
+  const p = tempProject();
+  const missed = [];
+  for (const [id, cmd] of Object.entries(RULE_EXAMPLE)) {
+    for (const run of RUNNERS) if (stopsAs(p, 'Bash', { command: run(cmd) }) !== id) missed.push(`${id}: ${run(cmd)}`);
+    for (const c of [`iex '${cmd}'`, `'${cmd}' | Invoke-Expression`]) if (stopsAs(p, 'PowerShell', { command: c }) !== id) missed.push(`${id}: ${c}`);
+  }
+  assert.deepStrictEqual(missed, [], 'should stop');
+});
+
 test('README claim: every example in the "What it stops" table is stopped by its rule', () => {
   // The table's examples written out as commands ("..." filled in).
   const TABLE = [
@@ -999,6 +1184,24 @@ test('the stop cases catch a copy whose wrapper handling is removed', () => {
     fs.writeFileSync(f, src.replace(marker, marker + ' return null;'));
   });
   assert.ok(missedStops(decideFn) > 0, 'removing the wrapper handling went unnoticed');
+});
+
+test('the stop cases catch a copy without the POSIX reading, and one without the commands inside double quotes (0.2.10)', () => {
+  const mutants = [
+    ['no POSIX reading', '  segmentsInto(cmd, posix, 0, true);\n', '\n'],
+    ['no commands inside double quotes', '  for (const inner of inners) segmentsInto', '  if (false) for (const inner of inners) segmentsInto'],
+    ['no line continuation', "      if (cmd[i + 1] === '\\n') { i++; continue; }\n", '\n'],
+    ['no $\'...\'', "    if (c === '$' && cmd[i + 1] === \"'\") {", "    if (false) {"],
+  ];
+  for (const [name, from, to] of mutants) {
+    const decideFn = brokenCopy((dir) => {
+      const f = path.join(dir, 'lib.js');
+      const src = fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n');
+      assert.strictEqual(src.split(from).length - 1, 1, `lib.js changed: update the mutant "${name}"`);
+      fs.writeFileSync(f, src.replace(from, () => to));
+    });
+    assert.ok(missedStops(decideFn) > 0, `${name} went unnoticed`);
+  }
 });
 
 // ---- 0.2.7: the lists of options that take a value, checked against each CLI's own --help ----
