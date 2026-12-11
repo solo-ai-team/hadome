@@ -45,7 +45,7 @@ Messages are in English or Japanese. hadome picks Japanese when your computer's 
 | `deploy` | `vercel --prod`, `netlify deploy --prod`, `wrangler deploy`, `firebase deploy`, `fly deploy`, `npm publish`, `supabase db push`, `terraform apply` | Ships to production, where anyone can see it |
 | `db-drop` | `DROP TABLE`, `TRUNCATE TABLE`, `prisma migrate reset`, `dropdb` | Deletes database tables or their data |
 | `env-file` | `cat .env`, `Get-Content .env`, `find -name .env -exec cat`, opening `.env` with the Read tool, searching `.env` with Grep | API keys end up in the conversation log (templates such as `.env.example` are not stopped) |
-| `env-dump` | `env`, `printenv`, `Get-ChildItem env:` | Prints every environment variable, secrets included |
+| `env-dump` | `env`, `printenv`, `Get-ChildItem env:` | Prints every environment variable, secrets included (or writes them to a file, e.g. `env > env.txt`) |
 | `pipe-to-shell` | `curl ... \| sh`, `irm ... \| iex` | Runs a program from the internet without looking at it |
 
 Every rule also looks behind words that only wrap another command (`sudo -u root`, `timeout 10`, `nice`, `nohup`, `env A=1`, `time`, `stdbuf` ...) and inside commands run in a container or on another computer (`docker exec`, `docker compose exec`, `docker run`, `kubectl exec ... --`, `ssh host '...'`). Text in quotes that is only shown or searched (`echo "rm -rf x"`, `git grep "docker exec"`) is not stopped. SQL such as `DROP TABLE` and `curl … | sh` are looked for anywhere in the line, even inside quotes.
@@ -66,7 +66,7 @@ Create `.hadome/allow.json` in your project folder:
 ```
 
 - `off`: rule names (ids) not to stop — the left column above
-- `commands`: commands containing this text are not stopped
+- `commands`: whole commands to let through, written exactly as they are run. Since 0.2.8 only the whole command counts, and everything else in the line is still checked: with `"rm -rf ./tmp-cache"` allowed, `rm -rf ./tmp-cache && npm test` runs, but `rm -rf ./tmp-cache src` (more arguments), `rm -rf ./tmp-cache; rm -rf src` and a piece such as `"rm"` are still stopped. Before 0.2.8, any command that contained the text passed. When hadome stops a short command, its message shows the exact line to copy here
 - `mode`: `"deny"` (default: do not run it; tell the AI why) or `"ask"` (ask you on the spot whether to run it)
 - `lang`: `"en"` or `"ja"` for the messages (optional)
 - When the AI tries to change this file with its file tools (Write, Edit), you are asked every time (changes made through a shell command cannot be caught this way)
@@ -170,7 +170,7 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 | `deploy` | `vercel --prod`、`netlify deploy --prod`、`wrangler deploy`、`firebase deploy`、`fly deploy`、`npm publish`、`supabase db push`、`terraform apply` | 本番（誰でも見られる所）に出す |
 | `db-drop` | `DROP TABLE`、`TRUNCATE TABLE`、`prisma migrate reset`、`dropdb` | データベースの表や中身を消す |
 | `env-file` | `cat .env`、`Get-Content .env`、`find -name .env -exec cat`、Read ツールで `.env` を開く、Grep で `.env` を探す | API キーなどが会話の記録に残る（`.env.example` などのひな形は止めない） |
-| `env-dump` | `env`、`printenv`、`Get-ChildItem env:` | 環境変数の秘密がまとめて表示される |
+| `env-dump` | `env`、`printenv`、`Get-ChildItem env:` | 環境変数の秘密がまとめて表示される（`env > env.txt` のようにファイルへ書き出すのも同じ） |
 | `pipe-to-shell` | `curl ... \| sh`、`irm ... \| iex` | ネットから取った命令を中身を見ずに実行する |
 
 どの規則も、別の命令を包んで動かすだけの語（`sudo -u root`・`timeout 10`・`nice`・`nohup`・`env A=1`・`time`・`stdbuf` など）の後ろと、コンテナの中や別のコンピューターで動かす命令（`docker exec`・`docker compose exec`・`docker run`・`kubectl exec ... --`・`ssh host '...'`）の中も見ます。表示や検索のための引用符の中の文字（`echo "rm -rf x"`・`git grep "docker exec"`）は止めません。`DROP TABLE` などの SQL と `curl … | sh` は、引用符の中でも見つけたら止めます。
@@ -191,7 +191,7 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 ```
 
 - `off`：止めない名前（id）。上の表の左の列
-- `commands`：この文字を含む命令は止めない
+- `commands`：通す命令を、実行するときの形のまま 1 つ分丸ごと書く。0.2.8 から、丸ごと書いた命令だけを通し、同じ行のほかの部分は引き続き確かめます：`"rm -rf ./tmp-cache"` を足すと `rm -rf ./tmp-cache && npm test` は通り、`rm -rf ./tmp-cache src`（引数を足した物）・`rm -rf ./tmp-cache; rm -rf src`・`"rm"` のような断片は止まります。0.2.7 までは、この文字を含む命令は丸ごと通っていました。短い命令を止めたときは、ここに写す 1 行を知らせに出します
 - `mode`：`"deny"`（既定。実行せず AI に理由を返す）か `"ask"`（その場であなたに「実行してよいか」を聞く）
 - `lang`：知らせの言葉（`"ja"` か `"en"`。書かなくてよい）
 - AI がファイル編集の道具（Write・Edit）でこのファイルを書き換えようとしたときは、毎回あなたに確認が出ます（コマンドで書き換える抜け道までは塞げません）

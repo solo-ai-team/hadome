@@ -178,10 +178,10 @@ const RULES = [
   },
   {
     id: 'env-dump',
-    title: '環境変数をまとめて表示する（env、printenv、Get-ChildItem env:）',
-    why: '環境変数には API キーなどの秘密が入っていることがあり、表示すると会話の記録に残ります。',
-    title_en: 'Print all environment variables (env, printenv, Get-ChildItem env:)',
-    why_en: 'Environment variables can hold secrets such as API keys; printing them leaves them in the conversation log.',
+    title: '環境変数をまとめて表示する・ファイルに書き出す（env、printenv、Get-ChildItem env:）',
+    why: '環境変数には API キーなどの秘密が入っていることがあり、表示すると会話の記録に、ファイルに書き出すとそのファイルに残ります。',
+    title_en: 'Print or write out all environment variables (env, printenv, Get-ChildItem env:)',
+    why_en: 'Environment variables can hold secrets such as API keys; printing them leaves them in the conversation log, and writing them to a file leaves them in that file.',
     check: ({ tool, segs }) =>
       SHELL_TOOLS.has(tool) &&
       segs.some(({ name, args }) => {

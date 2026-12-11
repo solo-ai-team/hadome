@@ -32,9 +32,16 @@ const MSG = {
   ja: {
     allowEdit: '[hadome] 止める仕組みの許可リスト（.hadome/allow.json）を書き換えようとしています。あなたが決めた変更かを確かめてから許可してください。',
     broken: `（${DATA_DIR_NAME}/${ALLOW_FILE} が JSON として読めないため、許可リストは使っていません）`,
-    how: (id) =>
-      `必要な操作なら、あなた自身がターミナルで実行するか、${DATA_DIR_NAME}/${ALLOW_FILE} の "off" に "${id}" を足すと次から止まりません` +
-      '（例：{ "off": ["' + id + '"] }）。',
+    how: (id, command) => {
+      const c = copyable(command);
+      return (
+        '必要な操作なら、あなた自身がターミナルで実行してください。' +
+        (c
+          ? `この命令だけを次から通すなら、${DATA_DIR_NAME}/${ALLOW_FILE} の "commands" に足します（例：{ "commands": [${c}] }）。` +
+            `この種類の操作をすべて止めないなら "off" に "${id}" を足します（例：{ "off": ["${id}"] }）。`
+          : `次から止めないなら、${DATA_DIR_NAME}/${ALLOW_FILE} の "off" に "${id}" を足します（例：{ "off": ["${id}"] }）。`)
+      );
+    },
     reason: (title, why, how, note) =>
       `[hadome] 止めました：${title}\n` +
       `理由：${why}\n` +
@@ -44,9 +51,16 @@ const MSG = {
   en: {
     allowEdit: "[hadome] Something is trying to change hadome's allow list (.hadome/allow.json). Allow it only if this is a change you decided on.",
     broken: ` (${DATA_DIR_NAME}/${ALLOW_FILE} is not valid JSON, so the allow list is not being used.)`,
-    how: (id) =>
-      `If you really need this, run it yourself in your terminal, or add "${id}" to "off" in ${DATA_DIR_NAME}/${ALLOW_FILE} so it is not stopped next time` +
-      ' (example: { "off": ["' + id + '"] }).',
+    how: (id, command) => {
+      const c = copyable(command);
+      return (
+        'If you really need this, run it yourself in your terminal. ' +
+        (c
+          ? `To let only this command through next time, add it to "commands" in ${DATA_DIR_NAME}/${ALLOW_FILE} (example: { "commands": [${c}] }). ` +
+            `To stop nothing of this kind, add "${id}" to "off" (example: { "off": ["${id}"] }).`
+          : `To stop it no more, add "${id}" to "off" in ${DATA_DIR_NAME}/${ALLOW_FILE} (example: { "off": ["${id}"] }).`)
+      );
+    },
     reason: (title, why, how, note) =>
       `[hadome] Stopped: ${title}\n` +
       `Why: ${why}\n` +
@@ -54,6 +68,48 @@ const MSG = {
       `To the user: ${how}${note}`,
   },
 };
+
+// "commands" in allow.json lets a command through only when, with every allowed text taken out,
+// nothing left in it would still be stopped by this rule. Before 0.2.8 any command that merely contained
+// the text passed whole, so allowing "rm -rf ./tmp-cache" also let "rm -rf ./tmp-cache; rm -rf src" through.
+// Only a whole command counts: the allowed text must stand between command boundaries (start or end of the
+// line, ; & | ( ), a line break, or a quote). So "rm -rf ./tmp-cache src" or "git push --force origin x:main"
+// is not excused by allowing "rm -rf ./tmp-cache" or "git push --force origin x".
+const EDGE = '[;&|()\\n\\r]';
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+function excused(rule, ctx, allowed) {
+  if (!ctx.command) return Boolean(ctx.filePath) && allowed.some((c) => ctx.filePath.includes(c));
+  let rest = ctx.command;
+  for (const raw of allowed) {
+    const c = raw.trim();
+    if (!c) continue;
+    const e = escapeRegExp(c);
+    // a whole command between boundaries: "rm -rf x", "a && rm -rf x; b"
+    rest = rest.replace(new RegExp('(^\\s*|' + EDGE + '\\s*)' + e + '(?=\\s*(?:$|' + EDGE + '))', 'g'), (m, pre) => pre + ' true ');
+    // or the whole text inside one pair of quotes: bash -c "rm -rf x"
+    // (the quoted word must stand alone: "rm -rf x"' src' runs "rm -rf x src", so nothing may touch the quotes)
+    rest = rest.replace(
+      new RegExp('(^|[\\s;&|()])(["\'`])\\s*' + e + '\\s*\\2(?=$|[\\s;&|()])', 'g'),
+      (m, pre, q) => pre + q + 'true' + q
+    );
+  }
+  if (rest === ctx.command) return false;
+  try {
+    return !rule.check({ ...ctx, command: rest, segs: segments(rest) });
+  } catch {
+    return false; // when unsure, keep stopping
+  }
+}
+
+// The command itself, as a JSON string, when it is short enough to copy into allow.json; otherwise null.
+function copyable(command) {
+  if (!command || command.length > 100 || /[\r\n]/.test(command)) return null;
+  // do not repeat a command that seems to carry a secret
+  if (/token|secret|password|passwd|bearer|authorization|api[_-]?key/i.test(command)) return null;
+  return JSON.stringify(command);
+}
 
 function decide(input) {
   const tool = input.tool_name || '';
@@ -87,13 +143,12 @@ function decide(input) {
       hit = false;
     }
     if (!hit) continue;
-    const target = command || filePath;
-    if (target && allow.commands.some((c) => target.includes(c))) continue;
+    if (allow.commands.length && excused(rule, ctx, allow.commands)) continue;
     const en = allow.lang === 'en';
     const reason = m.reason(
       en ? rule.title_en || rule.title : rule.title,
       en ? rule.why_en || rule.why : rule.why,
-      m.how(rule.id),
+      m.how(rule.id, command),
       allow.broken ? m.broken : ''
     );
     return { decision: allow.mode, rule: rule.id, reason };
