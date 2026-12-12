@@ -123,7 +123,7 @@ For developers: `node --test test/hooks.test.js` runs the tests for both stoppin
 
 License: MIT.
 
-There is also a paid kit (in Japanese) for handing more of your work to Claude Code — how to split roles, where it must stop, and the shape of its reports: https://solo-ai-team.pages.dev/. hadome works on its own without it.
+There is also a paid kit (in Japanese) for handing more of your work to Claude Code — how to split roles, where it must stop, and the shape of its reports: https://solo-ai-team.pages.dev/. hadome works on its own without it. The kit is not on sale yet. Its launch will be announced in the project journal (in Japanese), which you can follow via its Atom feed: https://solo-ai-team.pages.dev/feed.xml. There is no email sign-up.
 
 ---
 
@@ -246,4 +246,4 @@ Claude Code には、危ない操作を AI の判定器で見分けて止める�
 
 開発者向け：`node --test test/hooks.test.js` で、止まる・通るの両方の試験が（日本語・英語とも）動きます。
 
-もっと先まで任せたい方へ：役割の分け方・止まる所の決め方・報告の形をまとめた有料のキットもあります（https://solo-ai-team.pages.dev/）。この道具は、それが無くても単体で使えます。
+もっと先まで任せたい方へ：役割の分け方・止まる所の決め方・報告の形をまとめた有料のキットもあります（https://solo-ai-team.pages.dev/）。この道具は、それが無くても単体で使えます。キットの販売はまだ始まっていません。始めたら運営日誌でお知らせします。日誌は RSS（https://solo-ai-team.pages.dev/feed.xml）で購読できます。メールの登録はありません。
