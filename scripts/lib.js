@@ -527,6 +527,11 @@ function withoutCatHeredocs(text) {
   return { text: 'cat\n' + rest, extra: quoted ? [] : substitutions(body) };
 }
 
+// "$IFS" (not "$IFSX") and a whole "${IFS}" / "${IFS<op>...}" ("${IFS:0:1}", "${IFS-}", "${IFS[0]}").
+// "${#IFS}" and "${!IFS}" are not the separator.
+const IFS_NAME = /^IFS(?![A-Za-z0-9_])/;
+const IFS_PARAM = /^\$\{IFS(?:[^A-Za-z0-9_}][\s\S]*)?\}$/;
+
 // Split a command line into tokens the way a POSIX shell quotes: backslash escapes, "\<newline>" joins lines,
 // $'...' is decoded, and in double quotes \" \$ \` \\ are escapes. The text of each $(...) and `...` inside double quotes
 // is added to inners (those commands are run too); the word keeps the raw text so a string run again is read again.
@@ -566,8 +571,13 @@ function tokenizePosix(cmd, inners) {
     // ${...} is part of one word ("#" inside is not a comment); a $(...) inside is still read
     // "$$" is one unit: in "$${" the "{" is a plain character
     if (c === '$' && cmd[i + 1] === '$') { cur += '$$'; hasCur = true; i++; continue; }
+    // 0.2.11: an unquoted $IFS, ${IFS} or ${IFS:0:1} is the field separator (a space by default) and splits the word:
+    // "rm${IFS}-rf${IFS}src" runs "rm -rf src". In quotes it stays one word ("$IFS" is handled in the double-quote branch).
+    // The end of ${IFS...} is found with paramEnd (quotes and $(...) inside are read), so "${IFS:-'}'}" does not shift the reading.
+    if (c === '$' && IFS_NAME.test(cmd.slice(i + 1, i + 5))) { push(); i += 3; continue; }
     if (c === '$' && cmd[i + 1] === '{') {
       const e = paramEnd(cmd, i, 0, inners);
+      if (e >= 0 && IFS_PARAM.test(cmd.slice(i, e + 1))) { push(); i = e; continue; }
       if (e >= 0) {
         cur += cmd.slice(i, e + 1);
         hasCur = true;

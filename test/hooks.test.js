@@ -319,9 +319,30 @@ const STOP_CASES = [
   [...bash('echo "$(echo ${x; rm -rf src)"'), 'delete-recursive'],
   [...bash('echo "$(echo $$${x:- #}; rm -rf src)"'), 'delete-recursive'],
   [...bash('echo "$(echo \\$${x:- #}; rm -rf src)"'), 'delete-recursive'],
+  // 0.2.11: an unquoted $IFS / ${IFS} splits words like a space ("rm${IFS}-rf${IFS}src")
+  [...bash('rm${IFS}-rf${IFS}src'), 'delete-recursive'],
+  [...bash('rm$IFS-rf$IFS/'), 'delete-recursive'],
+  [...bash('git${IFS}push${IFS}origin${IFS}main${IFS}--force'), 'git-force-push'],
+  [...bash('rm${IFS:0:1}-rf${IFS:0:1}src'), 'delete-recursive'],
+  [...bash('cd app && git${IFS}reset$IFS--hard'), 'git-discard'],
+  [...bash('rm${IFS-}-rf src'), 'delete-recursive'],
+  // a "}" in quotes inside ${IFS...} must not shift the reading of what follows (security review 12-12)
+  [...bash("echo ${IFS:-'}'}; $'rm' -rf src; echo 'x'"), 'delete-recursive'],
+  [...bash('echo ${IFS:-"}"}; $\'rm\' -rf src; echo "x"'), 'delete-recursive'],
+  [...bash("echo ${IFS:-'}'}; git push origin main \\\n--force; echo 'x'"), 'git-force-push'],
+  [...bash("echo ${IFS:-'}'}; git commit -m \"$(git reset --hard)\"; echo 'x'"), 'git-discard'],
+  [...bash("echo ${IFS:-$(echo '}')}; $'rm' -rf src"), 'delete-recursive'],
 ];
 
 const PASS_CASES = [
+  // 0.2.11: $IFS in single quotes is plain text, and ordinary uses of IFS are not stopped
+  bash("echo '${IFS}rm -rf src'"),
+  bash("echo 'rm$IFS-rf$IFS/'"),
+  bash('echo "$IFS"'),
+  bash('echo "rm${IFS}-rf${IFS}src"'),
+  bash('IFS=, read a b <<< "x,y"'),
+  bash('while IFS= read -r line; do echo "$line"; done < list.txt'),
+  bash('OLDIFS=$IFS; IFS=:; echo $PATH; IFS=$OLDIFS'),
   bash('rm file.txt'),
   bash('rm -f build.log'),
   bash('git rm -r --cached dist'),
@@ -1192,6 +1213,8 @@ test('the stop cases catch a copy without the POSIX reading, and one without the
     ['no commands inside double quotes', '  for (const inner of inners) segmentsInto', '  if (false) for (const inner of inners) segmentsInto'],
     ['no line continuation', "      if (cmd[i + 1] === '\\n') { i++; continue; }\n", '\n'],
     ['no $\'...\'', "    if (c === '$' && cmd[i + 1] === \"'\") {", "    if (false) {"],
+    ['no $IFS as a space', "    if (c === '$' && IFS_NAME.test(", "    if (false && IFS_NAME.test("],
+    ['no ${IFS} as a space', '      if (e >= 0 && IFS_PARAM.test(', '      if (false && IFS_PARAM.test('],
   ];
   for (const [name, from, to] of mutants) {
     const decideFn = brokenCopy((dir) => {
