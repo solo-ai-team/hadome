@@ -12,19 +12,20 @@ const ALLOW_FILE = 'allow.json';
 
 function loadAllow(project) {
   const file = path.join(project, DATA_DIR_NAME, ALLOW_FILE);
-  if (!fs.existsSync(file)) return { off: [], commands: [], mode: 'deny', broken: false, lang: pickLang() };
+  // mode: null = no "mode" written, so each rule's own default applies (rule.decision, else deny).
+  if (!fs.existsSync(file)) return { off: [], commands: [], mode: null, broken: false, lang: pickLang() };
   try {
     const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, ''));
     return {
       off: Array.isArray(j.off) ? j.off.map(String) : [],
       commands: Array.isArray(j.commands) ? j.commands.map(String).filter((s) => s.trim()) : [],
-      mode: j.mode === 'ask' ? 'ask' : 'deny',
+      mode: j.mode === 'ask' || j.mode === 'deny' ? j.mode : null,
       broken: false,
       lang: pickLang(j.lang),
     };
   } catch {
     // A broken allow file must not switch the guard off. Keep guarding and say so.
-    return { off: [], commands: [], mode: 'deny', broken: true, lang: pickLang() };
+    return { off: [], commands: [], mode: null, broken: true, lang: pickLang() };
   }
 }
 
@@ -52,6 +53,27 @@ const MSG = {
       `理由：${why}\n` +
       `AI へ：この操作は実行せず、何をしようとしたか・なぜ必要かを利用者に日本語で説明し、判断を仰いでください。別の書き方で同じ操作をしないでください。\n` +
       `利用者へ：${how}${note}`,
+    // "ask": Claude Code shows this to the person in the permission prompt (and to the AI only when no one can answer, as in -p).
+    howAsk: (id, command) => {
+      const c = copyable(command);
+      return (
+        'よければ、この確認で許可してください。' +
+        (c
+          ? `この命令だけを次から確かめずに通すなら、${DATA_DIR_NAME}/${ALLOW_FILE} の "commands" に足します（例：{ "commands": [${c}] }）。` +
+            `この種類の操作をすべて確かめないなら "off" に "${id}" を足します（例：{ "off": ["${id}"] }）。`
+          : `次から確かめないなら、${DATA_DIR_NAME}/${ALLOW_FILE} の "off" に "${id}" を足します（例：{ "off": ["${id}"] }）。`)
+      );
+    },
+    ask: (title, why, how, note) =>
+      `[hadome] 確認します：${title}\n` +
+      `理由：${why}\n` +
+      `利用者へ：${how}${note}\n` +
+      `（確認に答える人がいないとき）AI へ：許可されなかったときは、別の書き方で同じ操作をせず、利用者に日本語で判断を仰いでください。`,
+    unreadableAsk:
+      '[hadome] 確認します：命令を読み切れません（$( などの入れ子が深すぎます）\n' +
+      '理由：中身を確かめられない命令です。\n' +
+      '利用者へ：中身を確かめてから許可してください。\n' +
+      '（確認に答える人がいないとき）AI へ：許可されなかったときは、もっと短い形に書き直すか、何をしたいかを利用者に日本語で説明して判断を仰いでください。',
   },
   en: {
     allowEdit: "[hadome] Something is trying to change hadome's allow list (.hadome/allow.json). Allow it only if this is a change you decided on.",
@@ -76,6 +98,26 @@ const MSG = {
       `Why: ${why}\n` +
       `To the AI: do not run this. Explain to the user what you were trying to do and why it is needed, then ask them to decide. Do not try the same operation written another way.\n` +
       `To the user: ${how}${note}`,
+    howAsk: (id, command) => {
+      const c = copyable(command);
+      return (
+        'If this is fine, allow it at this prompt. ' +
+        (c
+          ? `To let only this command through without asking next time, add it to "commands" in ${DATA_DIR_NAME}/${ALLOW_FILE} (example: { "commands": [${c}] }). ` +
+            `To ask about nothing of this kind, add "${id}" to "off" (example: { "off": ["${id}"] }).`
+          : `To ask no more, add "${id}" to "off" in ${DATA_DIR_NAME}/${ALLOW_FILE} (example: { "off": ["${id}"] }).`)
+      );
+    },
+    ask: (title, why, how, note) =>
+      `[hadome] Confirm: ${title}\n` +
+      `Why: ${why}\n` +
+      `To the user: ${how}${note}\n` +
+      `(When no one can answer this prompt) To the AI: if this is not allowed, do not try the same operation written another way; ask the user to decide.`,
+    unreadableAsk:
+      '[hadome] Confirm: this command cannot be read to the end ("$(" or similar nested too deep)\n' +
+      'Why: its content cannot be checked.\n' +
+      'To the user: allow it only after checking what it does.\n' +
+      '(When no one can answer this prompt) To the AI: if this is not allowed, write it in a shorter form, or explain to the user what you want to do and ask them to decide.',
   },
 };
 
@@ -155,7 +197,11 @@ function quotedStandsAlone(segs) {
 
 // The command itself, as a JSON string, when it is short enough to copy into allow.json; otherwise null.
 function copyable(command) {
-  if (!command || command.length > 100 || /[\r\n]/.test(command)) return null;
+  if (!command || command.length > 100) return null;
+  // control characters (line breaks, ESC, ...), the Unicode line/paragraph separators, invisible and direction
+  // characters (format characters such as U+200B and U+202E, variation selectors) and spaces other than the plain
+  // one: an example that shows them could be read differently on screen than what it lets through, so no example
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u.test(command)) return null;
   // do not repeat a command that seems to carry a secret
   if (/token|secret|password|passwd|bearer|authorization|api[_-]?key/i.test(command)) return null;
   return JSON.stringify(command);
@@ -191,8 +237,14 @@ function decide(input) {
   if (['Write', 'Edit'].includes(tool) && /(^|[\\/])\.hadome[\\/]allow\.json$/i.test(filePath)) {
     return { decision: 'ask', rule: 'allow-edit', reason: m.allowEdit };
   }
-  if (unreadable) return { decision: allow.mode, rule: 'unreadable', reason: m.unreadable };
+  if (unreadable) {
+    const decision = allow.mode || 'deny';
+    return { decision, rule: 'unreadable', reason: decision === 'ask' ? m.unreadableAsk : m.unreadable };
+  }
 
+  // A line can hit more than one rule ("git stash -u; vercel --prod"). A rule that denies wins over one that asks,
+  // so the first deny is returned and the first ask is kept until every rule has been checked.
+  let firstAsk = null;
   for (const rule of RULES) {
     if (allow.off.includes(rule.id)) continue;
     let hit = false;
@@ -204,15 +256,19 @@ function decide(input) {
     if (!hit) continue;
     if (allow.commands.length && excused(rule, ctx, allow.commands)) continue;
     const en = allow.lang === 'en';
-    const reason = m.reason(
+    // 0.2.12: a "mode" written in allow.json wins (the person said so); without it each rule has its own default.
+    const decision = allow.mode || rule.decision || 'deny';
+    const ask = decision === 'ask';
+    const reason = (ask ? m.ask : m.reason)(
       en ? rule.title_en || rule.title : rule.title,
       en ? rule.why_en || rule.why : rule.why,
-      m.how(rule.id, command),
+      (ask ? m.howAsk : m.how)(rule.id, command),
       allow.broken ? m.broken : ''
     );
-    return { decision: allow.mode, rule: rule.id, reason };
+    if (!ask) return { decision, rule: rule.id, reason };
+    if (!firstAsk) firstAsk = { decision, rule: rule.id, reason };
   }
-  return null;
+  return firstAsk;
 }
 
 function main() {
@@ -222,7 +278,8 @@ function main() {
   if (!d) return 0; // no output: the normal permission flow applies
 
   try {
-    appendEvent(projectDir(input), input.session_id, { kind: 'stopped', rule: d.rule, decision: d.decision });
+    // 0.2.12: an ask is counted apart from a stop ("asked"): the person may still allow it
+    appendEvent(projectDir(input), input.session_id, { kind: d.decision === 'ask' ? 'asked' : 'stopped', rule: d.rule, decision: d.decision });
   } catch {
     // logging must never break the guard
   }

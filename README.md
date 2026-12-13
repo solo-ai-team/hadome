@@ -5,7 +5,7 @@
 hadome (歯止め, "brake" in Japanese) is a small, free safety plugin for people who are new to Claude Code. It does two things:
 
 1. **Stops risky operations before they run** — recursive deletes, force pushes, production deploys, reading `.env` files and a few more — and tells you, in plain words, why.
-2. **Keeps a local work log** — one line per conversation with the number of files changed, edits, commands run (and how many of them failed) and operations stopped, saved inside your project. See it with `/hadome:worklog`.
+2. **Keeps a local work log** — one line per conversation with the number of files changed, edits, commands run (and how many of them failed), operations stopped and operations it asked you about, saved inside your project. See it with `/hadome:worklog`.
 
 No sign-up. **It sends nothing and fetches nothing** (no network access). It uses only the Node.js standard library; there are no packages to install.
 
@@ -42,6 +42,7 @@ Messages are in English or Japanese. hadome picks Japanese when your computer's 
 | `delete-recursive` | `rm -rf`, `rm -r`, `Remove-Item -Recurse`, `rmdir /s`, `find -delete`, and the same run through `xargs`, `find -exec`, or a shell string (`bash -c '...'`, `pwsh -Command`, `cmd /c`) | Deletes a folder and everything in it, skipping the trash |
 | `git-force-push` | `git push --force`, `git push -f`, `git push origin +main` | Overwrites remote history (`--force-with-lease` is not stopped) |
 | `git-discard` | `git reset --hard`, `git clean -f`, `git checkout -- .`, `git checkout HEAD file`, `git restore .`, `git switch --discard-changes`, `git stash drop` | Throws away uncommitted changes |
+| `git-stash` (asks) | `git stash`, `git stash -u`, `git stash push`, `git stash save` | Takes uncommitted work out of the working folder. Because `git stash pop` brings it back, hadome asks you instead of stopping it (since 0.2.12). `git stash list`, `show`, `pop`, `apply` and `branch` are not stopped; `drop` and `clear` are `git-discard` |
 | `deploy` | `vercel --prod`, `netlify deploy --prod`, `wrangler deploy`, `firebase deploy`, `fly deploy`, `npm publish`, `supabase db push`, `terraform apply` | Ships to production, where anyone can see it |
 | `db-drop` | `DROP TABLE`, `TRUNCATE TABLE`, `prisma migrate reset`, `dropdb` | Deletes database tables or their data |
 | `env-file` | `cat .env`, `Get-Content .env`, `find -name .env -exec cat`, opening `.env` with the Read tool, searching `.env` with Grep | API keys end up in the conversation log (templates such as `.env.example` are not stopped) |
@@ -50,7 +51,7 @@ Messages are in English or Japanese. hadome picks Japanese when your computer's 
 
 Every rule also looks behind words that only wrap another command (`sudo -u root`, `timeout 10`, `nice`, `nohup`, `env A=1`, `time`, `stdbuf` ...) and inside commands run in a container or on another computer (`docker exec`, `docker compose exec`, `docker run`, `kubectl exec ... --`, `ssh host '...'`). Since 0.2.9 it also checks the text inside these forms that run a string as a command: `eval 'rm -rf x'`, `echo 'rm -rf x' | sh`, `bash <<< '...'`, `iex '...'`, `'...' | Invoke-Expression` (`echo "$CMD" | sh` and `cat a.sh | sh` are not stopped: the text is not in the line). Since 0.2.10 it also reads these forms the way bash does: a command split over lines with `\` (`git push origin main \` + new line + `--force`), commands inside double quotes (`git commit -m "$(git reset --hard)"`, `` "`...`" ``, with `\"` inside the quotes), `$'...'` (`$'rm' -rf src`), and text written in the line that is run as a command (`$(echo 'rm -rf x')`, `source <(echo '...')`, `[scriptblock]::Create('...')`). `$(...)` in single quotes is not run by the shell, so it is not stopped (`echo 'cost $(x)'`). Since 0.2.11 an unquoted `$IFS` or `${IFS}` is read as a space, the way bash splits words with it (`rm${IFS}-rf${IFS}src`); in quotes it is plain text (`echo '${IFS}'`). In the usual commit form `git commit -m "$(cat <<'EOF'` … `EOF` … `)"`, the text between the two `EOF` lines only goes to `cat`, so its words are not read as commands; with an unquoted `<<EOF`, `$(...)` and `` `...` `` in that text are still checked, because bash runs them. A line nested too deeply to read (thousands of `"$(`) is stopped. A line that contains `$(`, a backquote, `<(`, `>(`, `\` + new line or `$'` does not use the `commands` allow list (what they put into the line is not known until it runs). Text in quotes that is only shown or searched (`echo "rm -rf x"`, `git grep "docker exec"`) is not stopped. SQL such as `DROP TABLE` and `curl … | sh` are looked for anywhere in the line, even inside quotes.
 
-When it stops something, hadome tells the AI not to run it and to explain to you what it was trying to do and ask you to decide. A short notice also appears on screen. `/hadome:rules` shows the list too.
+When it stops something, hadome tells the AI not to run it and to explain to you what it was trying to do and ask you to decide. A short notice also appears on screen. For `git-stash` it asks you instead: Claude Code shows hadome's reason in its permission prompt and you choose. In a run where no one can answer the prompt (`claude -p` started without something to receive it, such as `--permission-prompt-tool`), Claude Code refuses the command and the AI reads hadome's reason in the tool result instead (Claude Code's hooks documentation: https://code.claude.com/docs/en/hooks). We checked once that `claude -p --dangerously-skip-permissions` (Claude Code 2.1.337) refused it too: `git stash` did not run. We have not checked an interactive session started with `--dangerously-skip-permissions`. `/hadome:rules` shows the list too.
 
 ### Letting something through (allow list)
 
@@ -60,23 +61,22 @@ Create `.hadome/allow.json` in your project folder:
 {
   "off": ["deploy"],
   "commands": ["rm -rf ./tmp-cache"],
-  "mode": "deny",
   "lang": "en"
 }
 ```
 
 - `off`: rule names (ids) not to stop — the left column above
 - `commands`: whole commands to let through, written exactly as they are run. Since 0.2.8 only the whole command counts, and everything else in the line is still checked: with `"rm -rf ./tmp-cache"` allowed, `rm -rf ./tmp-cache && npm test` runs, but `rm -rf ./tmp-cache src` (more arguments), `rm -rf ./tmp-cache; rm -rf src` and a piece such as `"rm"` are still stopped. Before 0.2.8, any command that contained the text passed. Since 0.2.9 the allowed command quoted whole also passes inside `eval "…"`, `echo "…" | sh` and `iex ("…")`, but not with anything joined to it (`eval "rm -rf ./tmp-cache" src`). When hadome stops a short command, its message shows the exact line to copy here
-- `mode`: `"deny"` (default: do not run it; tell the AI why) or `"ask"` (ask you on the spot whether to run it)
+- `mode`: `"deny"` (for every rule: do not run it; tell the AI why) or `"ask"` (for every rule: ask you on the spot whether to run it). Without `mode`, each rule uses its own default: `git-stash` asks and the others deny. A `mode` you write makes every rule the same, so `"mode": "deny"` stops `git stash` too; to keep `git stash` asking, do not write `mode`. Before 0.2.12, `git stash` was not stopped, and the example above had `"mode": "deny"`: if you copied it, `git stash` is now stopped too. A `mode` other than `"deny"` or `"ask"` is ignored (each rule uses its own default)
 - `lang`: `"en"` or `"ja"` for the messages (optional)
 - When the AI tries to change this file with its file tools (Write, Edit), you are asked every time (changes made through a shell command cannot be caught this way)
-- If the file is not valid JSON, hadome ignores the allow list and applies every rule in the list (ordinary commands still run)
+- If the file is not valid JSON, hadome ignores the allow list and applies every rule in the list with its own default: `git-stash` asks and the others stop (ordinary commands still run)
 
 ## Work log
 
 - Where: `.hadome/worklog.jsonl` in your project (one line per conversation) and `.hadome/sessions/` (per-conversation counts)
 - hadome puts a `.gitignore` containing `*` in `.hadome/`, so none of it goes into git
-- What it records: times, **paths** of files edited (relative to the project), the **number** of commands run and how many of them failed (exit code not 0, or stopped partway), the names (ids) of stopped operations
+- What it records: times, **paths** of files edited (relative to the project), the **number** of commands run and how many of them failed (exit code not 0, or stopped partway), the names (ids) of operations stopped or asked about. `/hadome:worklog` counts them apart: "Stopped" (not run) and "Asked" (you were asked; since 0.2.12)
 - A failed command is counted too: Claude Code reports a command that fails as a separate event (PostToolUseFailure), and hadome listens to both. Edits that fail change nothing, so they are not counted. Commands you refuse at a permission prompt never run, so they are not counted
 - What it never records: **command text** (it can contain secrets), error messages, file contents, conversation text
 - To erase it, delete the `.hadome/` folder
@@ -132,7 +132,7 @@ There is also a paid kit (in Japanese) for handing more of your work to Claude C
 Claude Code を使い始めた方のための、無料の小さな安全装置です。2 つのことだけをします。
 
 1. **危ない操作の前で止める**：フォルダごとの削除・履歴を上書きする push・本番への公開・`.env` の読み出しなどを、実行の前に止めて、理由を平易な言葉で出します。
-2. **作業の記録を残す**：会話ごとに「変えたファイルの数・編集の回数・実行したコマンドの数（うち失敗した数）・止めた回数」を、プロジェクトの中のファイルに 1 行ずつ残します。`/hadome:worklog` で一覧を見られます。
+2. **作業の記録を残す**：会話ごとに「変えたファイルの数・編集の回数・実行したコマンドの数（うち失敗した数）・止めた回数・確認した回数」を、プロジェクトの中のファイルに 1 行ずつ残します。`/hadome:worklog` で一覧を見られます。
 
 登録は要りません。**外へは何も送りません**（ネットにつなぎません）。使う物は Node.js の標準機能だけで、追加のパッケージはありません。
 
@@ -167,6 +167,7 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 | `delete-recursive` | `rm -rf`、`rm -r`、`Remove-Item -Recurse`、`rmdir /s`、`find -delete`、`xargs`・`find -exec`・シェルの文字列（`bash -c '...'`・`pwsh -Command`・`cmd /c`）経由の同じ命令 | フォルダの中身をまとめて消す。ごみ箱に入らない |
 | `git-force-push` | `git push --force`、`git push -f`、`git push origin +main` | リモートの履歴を上書きする（`--force-with-lease` は止めない） |
 | `git-discard` | `git reset --hard`、`git clean -f`、`git checkout -- .`、`git checkout HEAD ファイル`、`git restore .`、`git switch --discard-changes`、`git stash drop` | commit していない変更を捨てる |
+| `git-stash`（確認する） | `git stash`、`git stash -u`、`git stash push`、`git stash save` | commit していない作業を作業フォルダから外す。`git stash pop` で戻せるので、止めずにその場であなたに確認します（0.2.12 から）。`git stash list`・`show`・`pop`・`apply`・`branch` は止めません。`drop`・`clear` は `git-discard` で止めます |
 | `deploy` | `vercel --prod`、`netlify deploy --prod`、`wrangler deploy`、`firebase deploy`、`fly deploy`、`npm publish`、`supabase db push`、`terraform apply` | 本番（誰でも見られる所）に出す |
 | `db-drop` | `DROP TABLE`、`TRUNCATE TABLE`、`prisma migrate reset`、`dropdb` | データベースの表や中身を消す |
 | `env-file` | `cat .env`、`Get-Content .env`、`find -name .env -exec cat`、Read ツールで `.env` を開く、Grep で `.env` を探す | API キーなどが会話の記録に残る（`.env.example` などのひな形は止めない） |
@@ -175,7 +176,7 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 
 どの規則も、別の命令を包んで動かすだけの語（`sudo -u root`・`timeout 10`・`nice`・`nohup`・`env A=1`・`time`・`stdbuf` など）の後ろと、コンテナの中や別のコンピューターで動かす命令（`docker exec`・`docker compose exec`・`docker run`・`kubectl exec ... --`・`ssh host '...'`）の中も見ます。0.2.9 から、文字列を命令として動かす次の形の中身も同じ規則で確かめます：`eval 'rm -rf x'`・`echo 'rm -rf x' | sh`・`bash <<< '...'`・`iex '...'`・`'...' | Invoke-Expression`（変数やファイルの中身を流す `echo "$CMD" | sh`・`cat a.sh | sh` は中身が行に無いので止めません）。0.2.10 から、次の形を bash と同じ決まりで読みます：`\` で行をまたいだ命令（`git push origin main \`＋改行＋`--force`）・二重引用符の中の命令（`git commit -m "$(git reset --hard)"`・`` "`...`" ``。引用符の中の `\"` も含む）・`$'...'`（`$'rm' -rf src`）・行に書いた文字を命令として動かす形（`$(echo 'rm -rf x')`・`source <(echo '...')`・`[scriptblock]::Create('...')`）。単一引用符の中の `$(...)` はシェルが動かさないので止めません（`echo 'cost $(x)'`）。0.2.11 から、引用符の外の `$IFS`・`${IFS}` は、bash がそこで語を区切るのと同じく空白として読みます（`rm${IFS}-rf${IFS}src`）。引用符の中ではただの文字です（`echo '${IFS}'`）。よくあるコミットの形 `git commit -m "$(cat <<'EOF'` … `EOF` … `)"` では、2 つの `EOF` の行の間の文は `cat` に渡るだけなので、命令としては読みません。引用符の無い `<<EOF` のときは、その文の中の `$(...)`・`` `...` `` は bash が動かすので確かめます。読み切れないほど入れ子の深い行（`"$(` を何千もつないだ物）は止めます。`$(`・バッククォート・`<(`・`>(`・`\`＋改行・`$'` を含む行は、`commands` の許可リストを使いません（行に入る中身が動かすまで分からないため）。表示や検索のための引用符の中の文字（`echo "rm -rf x"`・`git grep "docker exec"`）は止めません。`DROP TABLE` などの SQL と `curl … | sh` は、引用符の中でも見つけたら止めます。
 
-止めたときは、AI に「実行せず、何をしようとしたかを利用者に説明して判断を仰ぐ」ように伝えます。画面にも短い知らせが出ます。一覧は `/hadome:rules` でも見られます。
+止めたときは、AI に「実行せず、何をしようとしたかを利用者に説明して判断を仰ぐ」ように伝えます。画面にも短い知らせが出ます。`git-stash` は止めずに確認します：Claude Code の許可の確認の画面に hadome の理由が出て、あなたが選びます。確認に答える人がいない動かし方（`claude -p` で、`--permission-prompt-tool` などの確認の受け手を付けていないとき）では、Claude Code がその命令を断り、hadome の理由は道具の結果として AI に届きます（出典：Claude Code の hooks の公式文書 https://code.claude.com/docs/en/hooks）。権限の確認を飛ばす `claude -p --dangerously-skip-permissions`（Claude Code 2.1.337）でも断られ、`git stash` が動かなかったことを 1 回確かめました。`--dangerously-skip-permissions` で開いた対話の画面では確かめていません。一覧は `/hadome:rules` でも見られます。
 
 #### 止めたくないとき（許可リスト）
 
@@ -185,23 +186,22 @@ Claude Code を使い始めた方のための、無料の小さな安全装置�
 {
   "off": ["deploy"],
   "commands": ["rm -rf ./tmp-cache"],
-  "mode": "deny",
   "lang": "ja"
 }
 ```
 
 - `off`：止めない名前（id）。上の表の左の列
 - `commands`：通す命令を、実行するときの形のまま 1 つ分丸ごと書く。0.2.8 から、丸ごと書いた命令だけを通し、同じ行のほかの部分は引き続き確かめます：`"rm -rf ./tmp-cache"` を足すと `rm -rf ./tmp-cache && npm test` は通り、`rm -rf ./tmp-cache src`（引数を足した物）・`rm -rf ./tmp-cache; rm -rf src`・`"rm"` のような断片は止まります。0.2.7 までは、この文字を含む命令は丸ごと通っていました。0.2.9 から、引用符で丸ごと囲んだ許可の命令は `eval "…"`・`echo "…" | sh`・`iex ("…")` の中でも通り、何かをつないだ形（`eval "rm -rf ./tmp-cache" src`）は止まります。短い命令を止めたときは、ここに写す 1 行を知らせに出します
-- `mode`：`"deny"`（既定。実行せず AI に理由を返す）か `"ask"`（その場であなたに「実行してよいか」を聞く）
+- `mode`：`"deny"`（すべての規則で、実行せず AI に理由を返す）か `"ask"`（すべての規則で、その場であなたに「実行してよいか」を聞く）。書かないときは規則ごとの既定で、`git-stash` は確認し、ほかは止めます。`mode` を書くと全部の規則がそれにそろうので、`"mode": "deny"` なら `git stash` も止めます。`git stash` を確認のままにしたいときは `mode` を書きません。0.2.11 までは `git stash` を止めておらず、上の例に `"mode": "deny"` がありました：例どおり `"mode": "deny"` を書いた方は、`git stash` も止まります。`"deny"`・`"ask"` 以外の値は無視します（規則ごとの既定になります）
 - `lang`：知らせの言葉（`"ja"` か `"en"`。書かなくてよい）
 - AI がファイル編集の道具（Write・Edit）でこのファイルを書き換えようとしたときは、毎回あなたに確認が出ます（コマンドで書き換える抜け道までは塞げません）
-- JSON として読めないときは、許可リストを使わず、一覧のすべてのルールで止めます（普通の命令は止めません）
+- JSON として読めないときは、許可リストを使わず、一覧のすべてのルールを規則ごとの既定で働かせます：`git-stash` は確認し、ほかは止めます（普通の命令は止めません）
 
 ### 作業の記録
 
 - 置き場所：プロジェクトの `.hadome/worklog.jsonl`（1 会話 1 行）と `.hadome/sessions/`（会話ごとの数え上げ）
 - `.hadome/` には中身が `*` の `.gitignore` を自動で置くので、git に入りません
-- 記録する物：時刻、編集した**ファイルのパス**（プロジェクトからの相対パス）、コマンドを実行した**回数**とそのうち失敗した（終了コードが 0 でない、または途中で止まった）回数、止めた操作の名前（id）
+- 記録する物：時刻、編集した**ファイルのパス**（プロジェクトからの相対パス）、コマンドを実行した**回数**とそのうち失敗した（終了コードが 0 でない、または途中で止まった）回数、止めた・確認した操作の名前（id）。`/hadome:worklog` では「止めた」（実行しなかった）と「確認した」（あなたに確認した。0.2.12 から）を分けて数えます
 - 失敗したコマンドも数えます：Claude Code は失敗したコマンドを別の知らせ（PostToolUseFailure）で伝えるので、hadome は両方を受け取ります。失敗した編集は何も変えていないので数えません。許可の確認であなたが断ったコマンドは実行されていないので数えません
 - 記録しない物：**コマンドの文面**（中に秘密が書かれていることがあるため）、エラーの文面、ファイルの中身、会話の文面
 - 消したいときは `.hadome/` フォルダを消すだけです

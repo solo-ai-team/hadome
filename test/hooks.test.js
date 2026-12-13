@@ -38,6 +38,88 @@ function guard(project, tool, toolInput, session = 'sess-guard') {
 
 const bash = (command) => ['Bash', { command, description: 'test' }];
 
+// 0.2.12: commands that take uncommitted work out of the folder. git-stash asks (not denies) for these.
+const STASH_ASK_CASES = [
+  ['Bash', 'git stash'],
+  ['Bash', 'git stash -u'],
+  ['Bash', 'git stash push -u'],
+  ['Bash', 'git stash push --include-untracked'],
+  ['Bash', 'git stash -a'],
+  ['Bash', 'git stash save "m"'],
+  ['Bash', 'git stash push -m m -- src/a.js'],
+  ['Bash', 'git stash --keep-index'],
+  ['Bash', 'git stash 2>&1'],
+  ['Bash', 'git -C repo stash push -u'],
+  ['Bash', 'git --git-dir=.git --work-tree=. stash -u'],
+  ['Bash', 'git --git-dir .git stash -u'],
+  ['Bash', 'GIT_DIR=.git git stash -u'],
+  ['Bash', 'env GIT_WORK_TREE=. git stash -u'],
+  ['Bash', 'git status && git stash -u'],
+  ['Bash', 'cd app; git stash -u'],
+  ['Bash', "bash -c 'git -C x stash -u'"],
+  ['PowerShell', 'git -C x stash push -u'],
+  ['PowerShell', '& git stash -u'],
+  ['PowerShell', "& 'C:\\Program Files\\Git\\cmd\\git.exe' stash -u"],
+  ['PowerShell', "$env:GIT_DIR='x'; git stash -u"],
+  ['PowerShell', 'git.exe -C . stash'],
+  // an option's value is not the subcommand (each of these saves a stash with git 2.54)
+  ['Bash', 'git stash -m list'],
+  ['Bash', 'git stash -m pop'],
+  ['Bash', 'git stash push -m list'],
+  ['Bash', 'git stash --message list'],
+  ['Bash', 'git stash --mes list'],
+  ['Bash', 'git stash -qm pop'],
+  ['Bash', 'git stash -q -m show'],
+  ['Bash', 'git stash --pathspec-from-file list'],
+  // a group of short options with -m's value stuck to it (git reads it one letter at a time; checked with git 2.54)
+  ['Bash', 'git stash -pm1 list'], // -p and message "1": "list" is a path for the patch
+  ['Bash', 'git stash -qpm1 list'],
+  ['Bash', 'git stash -pm=1 list'], // message "=1"
+  ['Bash', 'git stash -um msg'],
+  ['Bash', 'git stash -um1'],
+  ['Bash', 'git stash -pu'], // no value-taking option at all
+  ['Bash', 'git stash -mp list'], // git 2.54 reads "p" as the message and stops, but hadome asks on the safe side
+  ['PowerShell', 'git stash -pm1 list'],
+  ['PowerShell', 'git stash -m list'],
+  // after "--" or with -p the words are paths for push
+  ['Bash', 'git stash -- list'],
+  ['Bash', 'git stash -q -- pop'],
+  ['Bash', 'git stash -p list'],
+  ['Bash', 'git stash --patch apply'],
+  // options and push/save
+  ['Bash', 'git stash -q'],
+  ['Bash', 'git stash -q push'],
+  ['Bash', 'git stash --quiet save x'],
+];
+// the forms that only look at or bring back a stash, and the same words as text
+const STASH_PASS_CASES = [
+  ['Bash', 'git stash list'],
+  ['Bash', 'git stash show -p'],
+  ['Bash', 'git stash pop'],
+  ['Bash', 'git stash apply stash@{0}'],
+  ['Bash', 'git stash branch b'],
+  ['Bash', 'git log --grep stash'],
+  ['Bash', "git commit -m 'git stash -u'"],
+  ['Bash', 'echo "git stash"'],
+  ['PowerShell', 'git stash list'],
+  ['PowerShell', 'git -C x stash pop'],
+  // an option before the subcommand: git 2.54 stops with "'push' can't be assumed" and changes nothing
+  ['Bash', 'git stash -q pop'],
+  ['Bash', 'git stash --quiet pop'],
+  ['Bash', 'git stash -q list'],
+  ['Bash', 'git stash --message=x pop'],
+  ['Bash', 'git stash -mx pop'],
+  ['Bash', 'git stash -qm1 list'], // message "1", then "list": git 2.54 stops with "'push' can't be assumed"
+  ['Bash', 'git stash -m1 pop'],
+  ['PowerShell', 'git stash -q pop'],
+  // help only (git prints help or usage and stashes nothing)
+  ['Bash', 'git stash --help'],
+  ['Bash', 'git stash -h'],
+  ['Bash', 'git stash -u --help'],
+];
+// rules whose default is "ask" (every other rule denies)
+const ASK_RULES = new Set(['git-stash']);
+
 // [tool, input, expected rule id]
 const STOP_CASES = [
   [...bash('rm -rf build'), 'delete-recursive'],
@@ -332,6 +414,17 @@ const STOP_CASES = [
   [...bash("echo ${IFS:-'}'}; git push origin main \\\n--force; echo 'x'"), 'git-force-push'],
   [...bash("echo ${IFS:-'}'}; git commit -m \"$(git reset --hard)\"; echo 'x'"), 'git-discard'],
   [...bash("echo ${IFS:-$(echo '}')}; $'rm' -rf src"), 'delete-recursive'],
+  // 0.2.12: git-discard through --git-dir, GIT_DIR and the PowerShell forms
+  [...bash('git --git-dir=.git --work-tree=. reset --hard'), 'git-discard'],
+  [...bash('git --git-dir .git clean -fd'), 'git-discard'],
+  [...bash('GIT_DIR=.git git checkout -- .'), 'git-discard'],
+  [...bash('env GIT_WORK_TREE=. git restore .'), 'git-discard'],
+  ['PowerShell', { command: 'git -C x reset --hard' }, 'git-discard'],
+  ['PowerShell', { command: "& 'C:\\Program Files\\Git\\cmd\\git.exe' reset --hard" }, 'git-discard'],
+  ['PowerShell', { command: "$env:GIT_DIR='x'; git clean -fdx" }, 'git-discard'],
+  ['PowerShell', { command: 'git.exe -C . stash drop' }, 'git-discard'],
+  // 0.2.12: git-stash (asks by default; the work can come back with "git stash pop")
+  ...STASH_ASK_CASES.map(([tool, command]) => [tool, { command }, 'git-stash']),
 ];
 
 const PASS_CASES = [
@@ -354,8 +447,8 @@ const PASS_CASES = [
   bash('git checkout main'),
   bash('git checkout -b feature/login'),
   bash('git switch main'),
-  bash('git stash'),
   bash('git stash pop'),
+  ...STASH_PASS_CASES.map(([tool, command]) => [tool, { command, description: 'test' }]),
   bash('git log --grep restore'),
   // the same words appearing only as search terms must not stop
   bash('git grep restore src'),
@@ -545,8 +638,9 @@ test('stops risky operations with a Japanese reason', () => {
   for (const [tool, input, rule] of STOP_CASES) {
     const d = guard(p, tool, input);
     assert.ok(d, `should stop: ${tool} ${JSON.stringify(input)}`);
-    assert.strictEqual(d.permissionDecision, 'deny', `deny expected: ${JSON.stringify(input)}`);
-    assert.match(d.permissionDecisionReason, /止めました/);
+    const want = ASK_RULES.has(rule) ? 'ask' : 'deny';
+    assert.strictEqual(d.permissionDecision, want, `${want} expected: ${JSON.stringify(input)}`);
+    assert.match(d.permissionDecisionReason, want === 'ask' ? /^\[hadome\] 確認します：/ : /^\[hadome\] 止めました：/);
     assert.ok(d.permissionDecisionReason.includes(`"${rule}"`), `rule ${rule} expected for ${JSON.stringify(input)} but got: ${d.permissionDecisionReason}`);
   }
 });
@@ -612,6 +706,197 @@ test('allow.json: "off" turns a rule off, "commands" lets a command through, "mo
 
   fs.writeFileSync(path.join(p, '.hadome', 'allow.json'), JSON.stringify({ mode: 'ask' }));
   assert.strictEqual(guard(p, ...bash('git push --force')).permissionDecision, 'ask');
+});
+
+// ---- 0.2.12: git-stash asks; a "mode" written in allow.json wins over each rule's default ----
+const verdict = (d) => (d ? d.permissionDecision + ':' + (d.permissionDecisionReason.match(/"([a-z-]+)" を足します/) || [])[1] : 'pass');
+
+test('git-stash (0.2.12): asks for git stash / -u / push / save in every form, lets list, show, pop, apply, branch and text through', () => {
+  const p = tempProject();
+  const got = [...STASH_ASK_CASES, ...STASH_PASS_CASES].map(([tool, command]) => tool + ' ' + command + ' -> ' + verdict(guard(p, tool, { command })));
+  const want = [
+    ...STASH_ASK_CASES.map(([tool, command]) => tool + ' ' + command + ' -> ask:git-stash'),
+    ...STASH_PASS_CASES.map(([tool, command]) => tool + ' ' + command + ' -> pass'),
+  ];
+  assert.deepStrictEqual(got, want);
+});
+
+test('git-stash (0.2.12): the ask message is for the person (not "stopped"), says how to bring the work back, and shows no on-screen notice', () => {
+  const p = tempProject();
+  const r = run('guard.js', { session_id: 's', cwd: p, tool_name: 'Bash', tool_input: { command: 'git stash -u' } }, p);
+  assert.ok(r.out.trim(), 'git stash -u should not pass silently');
+  const j = JSON.parse(r.out);
+  const reason = j.hookSpecificOutput.permissionDecisionReason;
+  assert.deepStrictEqual(
+    {
+      decision: j.hookSpecificOutput.permissionDecision,
+      head: reason.split('\n')[0].slice(0, '[hadome] 確認します：コミット'.length),
+      stopped: /止めました|実行せず/.test(reason),
+      popBack: reason.includes('git stash pop'),
+      toUser: /\n利用者へ：よければ、この確認で許可してください。/.test(reason),
+      offExample: reason.includes('{ "off": ["git-stash"] }'),
+      commandsExample: reason.includes('{ "commands": ["git stash -u"] }'),
+      systemMessage: j.systemMessage,
+    },
+    {
+      decision: 'ask',
+      head: '[hadome] 確認します：コミット',
+      stopped: false,
+      popBack: true,
+      toUser: true,
+      offExample: true,
+      commandsExample: true,
+      systemMessage: undefined,
+    }
+  );
+  fs.writeFileSync(path.join(p, '.hadome', 'allow.json'), JSON.stringify({ lang: 'en' }));
+  const en = guard(p, ...bash('git stash -u')).permissionDecisionReason;
+  assert.deepStrictEqual(
+    { head: en.split('\n')[0].slice(0, 18), stopped: /Stopped|do not run this/.test(en), popBack: en.includes('git stash pop'), japanese: /[ぁ-んァ-ン一-龯]/.test(en) },
+    { head: '[hadome] Confirm: ', stopped: false, popBack: true, japanese: false }
+  );
+});
+
+test('the copy-this example (0.2.12): a command with a control character or a Unicode line separator gets no "commands" example', () => {
+  const p = tempProject();
+  const ch = (n) => String.fromCharCode(n);
+  const examples = (command) => {
+    const r = guard(p, ...bash(command)).permissionDecisionReason;
+    return [r.includes('"commands"'), r.includes('"off": ["delete-recursive"]')];
+  };
+  const got = Object.fromEntries(
+    [
+      ['plain', 'rm -rf build'],
+      ['tab', 'rm -rf' + ch(9) + 'build'],
+      ['esc', 'rm -rf build' + ch(0x1b) + '[2K'],
+      ['nul', 'rm -rf build' + ch(0)],
+      ['del', 'rm -rf build' + ch(0x7f)],
+      ['c1', 'rm -rf build' + ch(0x9b)],
+      ['lineSep', 'rm -rf build' + ch(0x2028)],
+      ['paraSep', 'rm -rf build' + ch(0x2029)],
+      ['newline', 'rm -rf build' + ch(10) + 'ls'],
+      // invisible and direction characters (format characters), odd spaces and variation selectors
+      ['rlo', 'rm -rf ' + ch(0x202e) + 'dliub'],
+      ['lri', 'rm -rf build' + ch(0x2066)],
+      ['zwsp', 'rm -rf bu' + ch(0x200b) + 'ild'],
+      ['wordJoiner', 'rm -rf bu' + ch(0x2060) + 'ild'],
+      ['bom', 'rm -rf build' + ch(0xfeff)],
+      ['softHyphen', 'rm -rf bu' + ch(0xad) + 'ild'],
+      ['tag', 'rm -rf build' + String.fromCodePoint(0xe0041)],
+      // (an odd space between words joins them into one word for the shell, so it is put at the end here)
+      ['nbsp', 'rm -rf build' + ch(0xa0)],
+      ['ideoSpace', 'rm -rf build' + ch(0x3000)],
+      ['varSel', 'rm -rf build' + ch(0xfe0f)],
+      ['japanese', 'rm -rf ビルド'],
+    ].map(([k, c]) => [k, examples(c)])
+  );
+  const none = [false, true];
+  assert.deepStrictEqual(got, {
+    plain: [true, true], tab: none, esc: none, nul: none, del: none, c1: none, lineSep: none, paraSep: none, newline: none,
+    rlo: none, lri: none, zwsp: none, wordJoiner: none, bom: none, softHyphen: none, tag: none, nbsp: none, ideoSpace: none,
+    varSel: none, japanese: [true, true],
+  });
+});
+
+test('work log (0.2.12): an ask is counted as "asked", apart from "stopped", and shown in its own column', () => {
+  const p = tempProject();
+  const sid = 'ask-count-session';
+  guard(p, ...bash('git stash -u'), sid); // asked
+  guard(p, ...bash('git stash'), sid); // asked
+  guard(p, ...bash('rm -rf src'), sid); // stopped
+  run('summarize.js', { session_id: sid, cwd: p, hook_event_name: 'Stop' }, p);
+  const row = JSON.parse(fs.readFileSync(path.join(p, '.hadome', 'worklog.jsonl'), 'utf8').trim().split('\n').pop());
+  assert.deepStrictEqual([row.stopped, row.asked], [1, 2]);
+  for (const [lang, head, today, line] of [
+    ['ja', /\| 止めた \| 確認した \| 会話 \|/, /止めた 1 回／確認した 2 回/, /\| 1 \| 2 \| ask-coun \|/],
+    ['en', /\| Stopped \| Asked \| Conversation \|/, /1 stopped \/ 2 asked/, /\| 1 \| 2 \| ask-coun \|/],
+  ]) {
+    const rep = spawnSync(process.execPath, [script('report.js'), '--dir', p], { encoding: 'utf8', env: { ...process.env, HADOME_LANG: lang } });
+    assert.strictEqual(rep.status, 0, rep.stderr);
+    assert.match(rep.stdout, head, lang);
+    assert.match(rep.stdout, today, lang);
+    assert.match(rep.stdout, line, lang);
+  }
+  // a conversation with only an ask still gets a line
+  const q = tempProject();
+  guard(q, ...bash('git stash'), 'only-ask');
+  run('summarize.js', { session_id: 'only-ask', cwd: q, hook_event_name: 'Stop' }, q);
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(q, '.hadome', 'worklog.jsonl'), 'utf8').trim()).asked, 1);
+});
+
+test('allow.json (0.2.12): an explicit "mode" wins over the rule default; "off" and "commands" work for git-stash; a deny rule wins over git-stash in one line', () => {
+  const p = tempProject();
+  fs.mkdirSync(path.join(p, '.hadome'));
+  const allowFile = path.join(p, '.hadome', 'allow.json');
+  const look = (allow, command) => {
+    if (allow === null) fs.rmSync(allowFile, { force: true });
+    else fs.writeFileSync(allowFile, typeof allow === 'string' ? allow : JSON.stringify(allow));
+    const d = guard(p, ...bash(command));
+    if (!d) return 'pass';
+    const head = d.permissionDecisionReason.startsWith('[hadome] 確認します：') ? '確認' : d.permissionDecisionReason.startsWith('[hadome] 止めました：') ? '止め' : '?';
+    return d.permissionDecision + ':' + head + ':' + verdict(d).split(':')[1];
+  };
+  const got = {
+    noFile: look(null, 'git stash -u'),
+    modeDeny: look({ mode: 'deny' }, 'git stash -u'),
+    modeAsk: look({ mode: 'ask' }, 'git stash -u'),
+    modeAskOtherRule: look({ mode: 'ask' }, 'git push --force'),
+    modeDenyOtherRule: look({ mode: 'deny' }, 'git push --force'),
+    modeUnknown: look({ mode: 'maybe' }, 'git stash -u'),
+    modeUnknownOtherRule: look({ mode: 'maybe' }, 'git push --force'),
+    broken: look('{ mode: deny', 'git stash -u'),
+    brokenOtherRule: look('{ mode: deny', 'git push --force'),
+    off: look({ off: ['git-stash'] }, 'git stash -u'),
+    offKeepsDiscard: look({ off: ['git-stash'] }, 'git stash drop'),
+    commands: look({ commands: ['git stash -u'] }, 'git stash -u'),
+    commandsJoined: look({ commands: ['git stash -u'] }, 'git stash -u && git stash'),
+    stashThenDeploy: look(null, 'git stash -u; vercel --prod'),
+    stashThenDrop: look(null, 'git stash && git stash drop'),
+    stashThenEnv: look(null, 'git stash -u && cat .env'),
+    unreadableAsk: look({ mode: 'ask' }, '"$('.repeat(3000) + 'x' + ')"'.repeat(3000)),
+    unreadable: look(null, '"$('.repeat(3000) + 'x' + ')"'.repeat(3000)),
+  };
+  assert.deepStrictEqual(got, {
+    noFile: 'ask:確認:git-stash',
+    modeDeny: 'deny:止め:git-stash',
+    modeAsk: 'ask:確認:git-stash',
+    modeAskOtherRule: 'ask:確認:git-force-push',
+    modeDenyOtherRule: 'deny:止め:git-force-push',
+    modeUnknown: 'ask:確認:git-stash',
+    modeUnknownOtherRule: 'deny:止め:git-force-push',
+    broken: 'ask:確認:git-stash',
+    brokenOtherRule: 'deny:止め:git-force-push',
+    off: 'pass',
+    offKeepsDiscard: 'deny:止め:git-discard',
+    commands: 'pass',
+    commandsJoined: 'ask:確認:git-stash',
+    stashThenDeploy: 'deny:止め:deploy',
+    stashThenDrop: 'deny:止め:git-discard',
+    stashThenEnv: 'deny:止め:env-file',
+    unreadableAsk: 'ask:確認:undefined',
+    unreadable: 'deny:止め:undefined',
+  });
+});
+
+test('rules report (0.2.12): git-stash shows "asking" by default and follows an explicit "mode"', () => {
+  const p = tempProject();
+  fs.mkdirSync(path.join(p, '.hadome'));
+  const rowOf = (allow) => {
+    fs.writeFileSync(path.join(p, '.hadome', 'allow.json'), JSON.stringify(allow));
+    const out = spawnSync(process.execPath, [script('report.js'), '--rules', '--dir', p], { encoding: 'utf8' }).stdout;
+    const cell = (id) => (out.split('\n').find((l) => l.startsWith('| ' + id + ' |')) || '').split('|').slice(-2, -1)[0].trim();
+    return [cell('git-stash'), cell('git-discard'), /規則ごとの既定|each rule's default/.test(out)];
+  };
+  assert.deepStrictEqual(
+    [rowOf({}), rowOf({ mode: 'deny' }), rowOf({ mode: 'ask' }), rowOf({ off: ['git-stash'] }), rowOf({ lang: 'en' })],
+    [
+      ['確認する', '止める', true],
+      ['止める', '止める', false],
+      ['確認する', '確認する', false],
+      ['外している', '止める', true],
+      ['asking', 'stopping', true],
+    ]
+  );
 });
 
 test('allow.json "commands" lets only the allowed part through, not a longer command that contains it (0.2.8)', () => {
@@ -853,7 +1138,7 @@ test('work log: failed commands (PostToolUseFailure) are counted, and counted ap
     assert.strictEqual(rep.status, 0);
     assert.match(rep.stdout, head, lang);
     assert.match(rep.stdout, today, lang);
-    assert.match(rep.stdout, /\| 4 \| 2 \| 0 \| fail-ses \|/, lang);
+    assert.match(rep.stdout, /\| 4 \| 2 \| 0 \| 0 \| fail-ses \|/, lang);
   }
 });
 
@@ -864,7 +1149,7 @@ test('work log: a log line written before 0.2.6 (no "failed") still shows, with 
   fs.writeFileSync(path.join(p, '.hadome', 'worklog.jsonl'), JSON.stringify(old) + '\n');
   const rep = spawnSync(process.execPath, [script('report.js'), '--dir', p], { encoding: 'utf8' });
   assert.strictEqual(rep.status, 0, rep.stderr);
-  assert.match(rep.stdout, /\| 3 \| - \| 0 \| old12345 \|/);
+  assert.match(rep.stdout, /\| 3 \| - \| 0 \| - \| old12345 \|/);
   // a new conversation in the same project keeps the old line
   run('record.js', { session_id: 'new-session', cwd: p, hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'false' }, error: 'Exit code 1' }, p);
   run('summarize.js', { session_id: 'new-session', cwd: p, hook_event_name: 'Stop' }, p);
@@ -929,13 +1214,13 @@ test('English: "lang": "en" in allow.json gives English reasons and reports for 
     if (rule === 'deploy') continue;
     const d = guard(p, tool, input);
     assert.ok(d, `should stop: ${JSON.stringify(input)}`);
-    assert.match(d.permissionDecisionReason, /^\[hadome\] Stopped: /);
+    assert.match(d.permissionDecisionReason, ASK_RULES.has(rule) ? /^\[hadome\] Confirm: / : /^\[hadome\] Stopped: /);
     assert.match(d.permissionDecisionReason, /\nWhy: /);
     assert.ok(!/[ぁ-んァ-ン一-龯]/.test(d.permissionDecisionReason), `no Japanese expected: ${d.permissionDecisionReason}`);
     assert.ok(d.permissionDecisionReason.includes(`"${rule}"`));
     seen.add(rule);
   }
-  assert.strictEqual(seen.size, 7);
+  assert.strictEqual(seen.size, RULES.length - 1); // every rule but deploy, which is off here
   const ask = guard(p, 'Write', { file_path: path.join(p, '.hadome', 'allow.json'), content: '{}' });
   assert.strictEqual(ask.permissionDecision, 'ask');
   assert.match(ask.permissionDecisionReason, /allow list/);
@@ -995,6 +1280,7 @@ const RULE_EXAMPLE = {
   'delete-recursive': 'rm -rf build',
   'git-force-push': 'git push --force',
   'git-discard': 'git reset --hard',
+  'git-stash': 'git stash -u',
   deploy: 'vercel --prod',
   'db-drop': 'dropdb app',
   'env-file': 'cat .env',
@@ -1089,6 +1375,10 @@ test('README claim: every example in the "What it stops" table is stopped by its
     ['Bash', 'git restore .', 'git-discard'],
     ['Bash', 'git switch --discard-changes main', 'git-discard'],
     ['Bash', 'git stash drop', 'git-discard'],
+    ['Bash', 'git stash', 'git-stash'],
+    ['Bash', 'git stash -u', 'git-stash'],
+    ['Bash', 'git stash push', 'git-stash'],
+    ['Bash', 'git stash save', 'git-stash'],
     ['Bash', 'vercel --prod', 'deploy'],
     ['Bash', 'netlify deploy --prod', 'deploy'],
     ['Bash', 'wrangler deploy', 'deploy'],
@@ -1185,6 +1475,129 @@ function missedStops(decideFn, onlyRule) {
     else process.env.CLAUDE_PROJECT_DIR = before;
   }
 }
+
+// 0.2.12: the git-stash tests above must notice a copy with one part of the new decision broken.
+function stashSignature(decideFn) {
+  const p = tempProject();
+  fs.mkdirSync(path.join(p, '.hadome'));
+  const allowFile = path.join(p, '.hadome', 'allow.json');
+  const before = process.env.CLAUDE_PROJECT_DIR;
+  process.env.CLAUDE_PROJECT_DIR = p;
+  const out = [];
+  try {
+    for (const allow of [null, { mode: 'deny' }, { mode: 'ask' }]) {
+      if (allow) fs.writeFileSync(allowFile, JSON.stringify(allow));
+      for (const [tool, command] of [...STASH_ASK_CASES, ...STASH_PASS_CASES, ['Bash', 'git stash -u; vercel --prod'], ['Bash', 'git push --force']]) {
+        const d = decideFn({ session_id: 's', cwd: p, tool_name: tool, tool_input: { command } });
+        out.push(JSON.stringify(allow) + ' ' + command + ' -> ' + (d ? d.decision + ':' + d.rule + ':' + d.reason.slice(0, 12) : 'pass'));
+      }
+    }
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+    else process.env.CLAUDE_PROJECT_DIR = before;
+  }
+  return out;
+}
+
+test('the git-stash tests catch broken copies of the new decision (0.2.12)', () => {
+  const good = stashSignature(decide);
+  assert.deepStrictEqual(stashSignature(brokenCopy(() => {})), good, 'an unchanged copy must give the same answers');
+  const mutants = [
+    ['rules.js', 'no default ask', "    decision: 'ask',\n", ''],
+    ['rules.js', 'bare git stash passes', '  }\n  return true;\n}', '  }\n  return false;\n}'],
+    ['rules.js', 'push passes', " || x === 'push'", ''],
+    ['rules.js', 'every stash word asks', "if (!x.startsWith('-')) return patch || x === 'push' || x === 'save';", "if (!x.startsWith('-')) return true;"],
+    ['rules.js', 'an option first always asks (0.2.12 first version)', 'const x = a[k];', "const x = a[k]; if (k === 0 && x.startsWith('-')) return true;"],
+    ['rules.js', '-m value read as the subcommand', "if (x.endsWith('m')) k++;", ''],
+    ['rules.js', 'a short group with a value stuck to it read as a word (0.2.12 -pm1)', "if (!x.startsWith('--')) {", 'if (/^-[A-Za-z]+$/.test(x)) {'],
+    ['rules.js', '-p inside a group ignored', "if (x.includes('p')) patch = true;", ''],
+    ['rules.js', 'a stuck message read as the next word (-m1 pop)', "if (x.endsWith('m')) k++;", "if (x.includes('m')) k++;"],
+    ['rules.js', '--message value read as the subcommand', 'STASH_VALUE_LONG.some((o) => o.startsWith(x))) k++;', 'STASH_VALUE_LONG.includes(x)) k++;'],
+    ['rules.js', 'words after -- read as the subcommand', "if (x === '--') return true;", ''],
+    ['rules.js', '-p ignored', 'return patch || ', 'return '],
+    ['rules.js', '--help asks', "if (x === '-h' || x === '--help') return false;", ''],
+    ['guard.js', 'rule default beats the written mode', "const decision = allow.mode || rule.decision || 'deny';", "const decision = rule.decision || allow.mode || 'deny';"],
+    ['guard.js', 'mode deny ignored', "mode: j.mode === 'ask' || j.mode === 'deny' ? j.mode : null,", "mode: j.mode === 'ask' ? 'ask' : null,"],
+    ['guard.js', 'first hit wins (ask before a later deny)', '    if (!ask) return { decision, rule: rule.id, reason };', '    return { decision, rule: rule.id, reason };'],
+    ['guard.js', 'ask uses the "stopped" message', '(ask ? m.ask : m.reason)(', 'm.reason('],
+  ];
+  const unnoticed = [];
+  for (const [file, name, from, to] of mutants) {
+    const decideFn = brokenCopy((dir) => {
+      const fp = path.join(dir, file);
+      const src = fs.readFileSync(fp, 'utf8').replace(/\r\n/g, '\n');
+      assert.strictEqual(src.split(from).length - 1, 1, file + ' changed: update the mutant "' + name + '"');
+      fs.writeFileSync(fp, src.replace(from, () => to));
+    });
+    // a copy that crashes is a broken mutant, not a noticed one
+    let sig;
+    try {
+      sig = stashSignature(decideFn);
+    } catch (e) {
+      unnoticed.push(name + ' (crashed: ' + (e && e.message) + ')');
+      continue;
+    }
+    if (JSON.stringify(sig) === JSON.stringify(good)) unnoticed.push(name);
+  }
+  assert.deepStrictEqual(unnoticed, [], 'broken copies that went unnoticed');
+});
+
+// 0.2.12 review fixes: the copy-this example and the "asked" count must notice a broken copy (run from the copy's folder).
+function askAndCopySignature(scriptsDir) {
+  const p = tempProject();
+  const exec = (name, input) =>
+    spawnSync(process.execPath, [path.join(scriptsDir, name)], {
+      input: JSON.stringify({ session_id: 'mut', cwd: p, ...input }),
+      encoding: 'utf8',
+      env: { ...process.env, CLAUDE_PROJECT_DIR: p },
+    }).stdout;
+  const reasonOf = (command) => JSON.parse(exec('guard.js', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } })).hookSpecificOutput.permissionDecisionReason;
+  const esc = reasonOf('rm -rf build' + String.fromCharCode(0x1b) + '[2K').includes('"commands"');
+  const sep = reasonOf('rm -rf build' + String.fromCharCode(0x2028)).includes('"commands"');
+  const rlo = reasonOf('rm -rf ' + String.fromCharCode(0x202e) + 'dliub').includes('"commands"');
+  const space = reasonOf('rm -rf build' + String.fromCharCode(0x3000)).includes('"commands"');
+  exec('guard.js', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git stash' } });
+  exec('summarize.js', { hook_event_name: 'Stop' });
+  const row = JSON.parse(fs.readFileSync(path.join(p, '.hadome', 'worklog.jsonl'), 'utf8').trim());
+  const rep = spawnSync(process.execPath, [path.join(scriptsDir, 'report.js'), '--dir', p], { encoding: 'utf8' }).stdout;
+  return JSON.stringify({ esc, sep, rlo, space, stopped: row.stopped, asked: row.asked, column: /\| 4 \| 1 \| mut \|/.test(rep) });
+}
+
+test('the copy-example and "asked" tests catch broken copies (0.2.12 review)', () => {
+  const copy = (file, from, to) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hadome-mutant-'));
+    for (const f of fs.readdirSync(path.join(ROOT, 'scripts'))) fs.copyFileSync(path.join(ROOT, 'scripts', f), path.join(dir, f));
+    if (file) {
+      const fp = path.join(dir, file);
+      const src = fs.readFileSync(fp, 'utf8').replace(/\r\n/g, '\n');
+      assert.strictEqual(src.split(from).length - 1, 1, file + ' changed: update the mutant for "' + from + '"');
+      fs.writeFileSync(fp, src.replace(from, () => to));
+    }
+    return dir;
+  };
+  const good = askAndCopySignature(path.join(ROOT, 'scripts'));
+  assert.strictEqual(good, JSON.stringify({ esc: false, sep: false, rlo: false, space: false, stopped: 4, asked: 1, column: true })); // the four rm -rf were stopped
+  assert.strictEqual(askAndCopySignature(copy()), good, 'an unchanged copy must give the same answers');
+  const mutants = [
+    ['guard.js', 'u001f', 'u0008'], // control characters after backspace (ESC) are let into the example
+    ['guard.js', 'u2028', 'u2027'], // the line separator is let into the example
+    ['guard.js', 'p{Cf}', 'p{Co}'], // invisible and direction characters (U+202E ...) are let into the example
+    ['guard.js', 'u3000', 'u2fff'], // the ideographic space is let into the example
+    ['guard.js', "kind: d.decision === 'ask' ? 'asked' : 'stopped'", "kind: 'stopped'"],
+    ['summarize.js', "asked: events.filter((e) => e.kind === 'asked').length,", ''],
+    ['report.js', "| ${r.asked === undefined ? '-' : r.asked} ", ''],
+  ];
+  const unnoticed = mutants.filter(([file, from, to]) => {
+    let sig;
+    try {
+      sig = askAndCopySignature(copy(file, from, to));
+    } catch (e) {
+      return false; // a copy whose log or report no longer reads is noticed
+    }
+    return sig === good;
+  });
+  assert.deepStrictEqual(unnoticed.map((m) => m.join(' -> ')), [], 'broken copies that went unnoticed');
+});
 
 test('the stop cases catch a copy with one rule switched off, for every rule', () => {
   assert.strictEqual(missedStops(brokenCopy(() => {})), 0, 'an unchanged copy must pass');

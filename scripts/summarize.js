@@ -30,6 +30,7 @@ function summarize(events, sessionId) {
     commands: events.filter((e) => e.kind === 'command').length,
     failed: events.filter((e) => e.kind === 'command' && e.failed === true).length,
     stopped: events.filter((e) => e.kind === 'stopped').length,
+    asked: events.filter((e) => e.kind === 'asked').length, // 0.2.12: asked the person instead of stopping
     replies: events.filter((e) => e.kind === 'turn').length,
     _sid: safeId(sessionId),
   };
@@ -50,8 +51,8 @@ function main() {
   if (input.hook_event_name !== 'SessionEnd') appendEvent(project, sid, { kind: 'turn' });
   const eventsFile = sessionEventsFile(project, sid);
   const events = readJsonLines(eventsFile);
-  // A conversation with no file edits, no commands and no stops is not worth a line.
-  if (!events.some((e) => e.kind === 'edit' || e.kind === 'command' || e.kind === 'stopped')) return 0;
+  // A conversation with no file edits, no commands, no stops and no asks is not worth a line.
+  if (!events.some((e) => e.kind === 'edit' || e.kind === 'command' || e.kind === 'stopped' || e.kind === 'asked')) return 0;
   upsert(path.join(dataDir(project), 'worklog.jsonl'), summarize(events, sid));
   return 0;
 }

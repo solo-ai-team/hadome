@@ -1,6 +1,6 @@
 ---
 name: worklog
-description: Show this project's local work log (per conversation - files changed, edits, commands run, operations stopped). It stays on this computer; nothing is sent. このプロジェクトでの作業の記録を一覧で見せる（外へは送らない）。
+description: Show this project's local work log (per conversation - files changed, edits, commands run, operations stopped, operations asked about). It stays on this computer; nothing is sent. このプロジェクトでの作業の記録（止めた・確認した回数を含む）を一覧で見せる（外へは送らない）。
 argument-hint: "[--all]"
 disable-model-invocation: true
 allowed-tools:

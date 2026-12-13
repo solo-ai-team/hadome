@@ -24,6 +24,39 @@ function withoutRedirects(args) {
 
 const SHELL_TOOLS =new Set(['Bash', 'PowerShell']);
 
+// "git stash <words>": does it take work out of the folder (stash push)? Read the way git does (checked with git 2.54):
+// - the first word that is not an option names the subcommand; with no word, push is assumed ("git stash", "git stash -u")
+// - an option's value is not that word: -m <message> / --message <message> / --pathspec-from-file <file>
+//   (long options may be shortened, as git allows: "git stash --mes list" saves a stash named "list")
+// - after "--" or with -p (--patch) the words are paths for push ("git stash -- list", "git stash -p list")
+// - with an option first, any other word stops git without doing anything ("git stash -q pop": "'push' can't be assumed")
+// - -h / --help only print help
+const STASH_VALUE_LONG = ['--message', '--pathspec-from-file'];
+function stashTakesWork(r) {
+  const a = withoutRedirects(r);
+  let patch = false;
+  for (let k = 0; k < a.length; k++) {
+    const x = a[k];
+    if (x === '--') return true;
+    if (x === '-h' || x === '--help') return false;
+    if (!x.startsWith('-')) return patch || x === 'push' || x === 'save';
+    if (!x.startsWith('--')) {
+      // a group of short options, whatever follows the letters: git reads "-pm1 list" as -p and message "1", so
+      // "list" is a path for the patch (0.2.12 first missed groups with a digit or "=" in them).
+      // Read on the safe side: any "p" in the group counts as -p, and a group ending in "m" takes the next word as
+      // the message. git reads the letters after -m as the message ("-mp list", "-mm pop" stop git), but hadome
+      // still asks for those, so that no form asked about before passes now.
+      if (x.includes('p')) patch = true;
+      if (x.endsWith('m')) k++; // "-m list", "-qm list": the next word is the message
+      continue;
+    }
+    if (x.includes('=')) continue; // --message=list
+    if (x.length >= 3 && '--patch'.startsWith(x)) patch = true;
+    if (x.length >= 3 && STASH_VALUE_LONG.some((o) => o.startsWith(x))) k++; // "--mes list"
+  }
+  return true;
+}
+
 // git's subcommand = the first word after "git" that is not an option. Options before it that take a value
 // ("-C <path>", "-c <k=v>") are skipped. Returns { sub, r } (r = the words after the subcommand) or null.
 const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env']);
@@ -101,6 +134,24 @@ const RULES = [
         if (sub === 'switch') return r.some((x) => x === '--discard-changes' || x === '--force' || x === '-f');
         if (sub === 'stash') return r.filter((x) => !x.startsWith('-')).slice(0, 1).some((x) => x === 'drop' || x === 'clear');
         return false;
+      }),
+  },
+  {
+    // 0.2.12: asks by default (decision: 'ask'), because the work can be brought back with "git stash pop".
+    // Stops the forms that take work out of the folder: "git stash", "git stash -u", "git stash push ...", "git stash save ...".
+    // Lets through the forms that only look at or bring back a stash (list, show, pop, apply, branch, create, store).
+    // drop and clear are git-discard (checked first, so they are still denied).
+    id: 'git-stash',
+    decision: 'ask',
+    title: 'コミットしていない作業を作業フォルダから外す（git stash / git stash -u / git stash push）',
+    why: 'git stash でコミットしていない作業を作業フォルダから外します（-u や -a なら新しいファイルも）。`git stash pop` で戻せますが、外したことに気づかないと作業が消えたように見えます。',
+    title_en: 'Take uncommitted work out of the working folder (git stash / git stash -u / git stash push)',
+    why_en: 'git stash takes your uncommitted work out of the working folder (with -u or -a, new files too). `git stash pop` brings it back, but if nobody notices, the work looks lost.',
+    check: ({ tool, segs }) =>
+      SHELL_TOOLS.has(tool) &&
+      segs.some(({ name, args }) => {
+        const g = gitSub(name, args);
+        return Boolean(g) && g.sub === 'stash' && stashTakesWork(g.r);
       }),
   },
   {
