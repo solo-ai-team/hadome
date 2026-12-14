@@ -34,7 +34,7 @@ const MSG = {
     allowEdit: '[hadome] 止める仕組みの許可リスト（.hadome/allow.json）を書き換えようとしています。あなたが決めた変更かを確かめてから許可してください。',
     broken: `（${DATA_DIR_NAME}/${ALLOW_FILE} が JSON として読めないため、許可リストは使っていません）`,
     unreadable:
-      '[hadome] 止めました：命令を読み切れません（$( などの入れ子が深すぎます）\n' +
+      '[hadome] 止めました：命令を読み切れません（$( などの入れ子が深すぎるか、閉じていない ${ があります）\n' +
       '理由：中身を確かめられない命令は、通さずに止めます。\n' +
       'AI へ：この命令は実行せず、もっと短い形に書き直すか、何をしたいかを利用者に日本語で説明して判断を仰いでください。\n' +
       '利用者へ：必要な操作なら、あなた自身がターミナルで実行してください。',
@@ -70,7 +70,7 @@ const MSG = {
       `利用者へ：${how}${note}\n` +
       `（確認に答える人がいないとき）AI へ：許可されなかったときは、別の書き方で同じ操作をせず、利用者に日本語で判断を仰いでください。`,
     unreadableAsk:
-      '[hadome] 確認します：命令を読み切れません（$( などの入れ子が深すぎます）\n' +
+      '[hadome] 確認します：命令を読み切れません（$( などの入れ子が深すぎるか、閉じていない ${ があります）\n' +
       '理由：中身を確かめられない命令です。\n' +
       '利用者へ：中身を確かめてから許可してください。\n' +
       '（確認に答える人がいないとき）AI へ：許可されなかったときは、もっと短い形に書き直すか、何をしたいかを利用者に日本語で説明して判断を仰いでください。',
@@ -79,7 +79,7 @@ const MSG = {
     allowEdit: "[hadome] Something is trying to change hadome's allow list (.hadome/allow.json). Allow it only if this is a change you decided on.",
     broken: ` (${DATA_DIR_NAME}/${ALLOW_FILE} is not valid JSON, so the allow list is not being used.)`,
     unreadable:
-      '[hadome] Stopped: this command cannot be read to the end ("$(" or similar nested too deep)\n' +
+      '[hadome] Stopped: this command cannot be read to the end ("$(" or similar nested too deep, or a "${" that is never closed)\n' +
       'Why: a command whose content cannot be checked is stopped, not let through.\n' +
       'To the AI: do not run this. Write it in a shorter form, or explain to the user what you want to do and ask them to decide.\n' +
       'To the user: if you really need this, run it yourself in your terminal.',
@@ -114,7 +114,7 @@ const MSG = {
       `To the user: ${how}${note}\n` +
       `(When no one can answer this prompt) To the AI: if this is not allowed, do not try the same operation written another way; ask the user to decide.`,
     unreadableAsk:
-      '[hadome] Confirm: this command cannot be read to the end ("$(" or similar nested too deep)\n' +
+      '[hadome] Confirm: this command cannot be read to the end ("$(" or similar nested too deep, or a "${" that is never closed)\n' +
       'Why: its content cannot be checked.\n' +
       'To the user: allow it only after checking what it does.\n' +
       '(When no one can answer this prompt) To the AI: if this is not allowed, write it in a shorter form, or explain to the user what you want to do and ask them to decide.',
@@ -213,6 +213,7 @@ function decide(input) {
   const command = typeof ti.command === 'string' ? ti.command : '';
   const filePath = typeof ti.file_path === 'string' ? ti.file_path : '';
   // 0.2.10: a line that cannot be read (for example "$(" nested thousands of times) is stopped, not let through.
+  // 0.2.13: so is a line with an unclosed "${" outside quotes (bash does not run it either).
   let segs = [];
   let unreadable = false;
   try {

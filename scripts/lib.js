@@ -383,6 +383,10 @@ function atCommand(s, k, start) {
 
 // The index of the "}" that closes "${" at s[i] (s[i] === '$'), or -1. Inside, "#" is not a comment and ")" does not
 // close a substitution. The text of each $(...) inside is added to inners when given (bash runs it).
+// 0.2.13 (#60): both callers throw on -1 (the line is "unreadable" and stopped). Reading on one character at a time
+// searched to the end again from every "${", so "${X:-" repeated a few hundred KB took longer than the 10 s hook
+// timeout, which turns every rule off. bash itself does not run a line with an unclosed "${" (a syntax error).
+const UNCLOSED_PARAM = 'hadome: "${" is not closed';
 function paramEnd(s, i, level = 0, inners) {
   let nest = 1;
   for (let k = i + 2; k < s.length; k++) {
@@ -432,8 +436,8 @@ function findClose(s, start, level = 0) {
     if (c === "'") { const e = s.indexOf("'", k + 1); if (e < 0) return -1; k = e; continue; }
     // "$$" (the shell's PID) is one unit: in "$${" the "{" is a plain character, not "${"
     if (c === '$' && s[k + 1] === '$') { k++; continue; }
-    // ${x:- #}: the "#" is not a comment (an unclosed "${" is read on as before)
-    if (c === '$' && s[k + 1] === '{') { const e = paramEnd(s, k, level); if (e >= 0) { k = e; continue; } }
+    // ${x:- #}: the "#" is not a comment
+    if (c === '$' && s[k + 1] === '{') { const e = paramEnd(s, k, level); if (e < 0) throw new Error(UNCLOSED_PARAM); k = e; continue; }
     if (c === '"') {
       for (k++; k < s.length && s[k] !== '"'; k++) {
         if (s[k] === '\\') k++;
@@ -577,13 +581,12 @@ function tokenizePosix(cmd, inners) {
     if (c === '$' && IFS_NAME.test(cmd.slice(i + 1, i + 5))) { push(); i += 3; continue; }
     if (c === '$' && cmd[i + 1] === '{') {
       const e = paramEnd(cmd, i, 0, inners);
-      if (e >= 0 && IFS_PARAM.test(cmd.slice(i, e + 1))) { push(); i = e; continue; }
-      if (e >= 0) {
-        cur += cmd.slice(i, e + 1);
-        hasCur = true;
-        i = e;
-        continue;
-      }
+      if (e < 0) throw new Error(UNCLOSED_PARAM);
+      if (IFS_PARAM.test(cmd.slice(i, e + 1))) { push(); i = e; continue; }
+      cur += cmd.slice(i, e + 1);
+      hasCur = true;
+      i = e;
+      continue;
     }
     if (c === '$' && cmd[i + 1] === "'") {
       const d = decodeAnsiC(cmd, i + 1);
@@ -886,7 +889,10 @@ function addSegment(ws, segs, depth, posix) {
     seg.args.forEach((a, k) => {
       if (!FIND_EXEC.includes(a)) return;
       const inner = [];
-      for (const x of seg.args.slice(k + 1)) {
+      // 0.2.13 (#60): read on from k without copying the rest of the words (a copy for every -exec grew with the square
+      // of the length: "find . -exec " repeated 400KB took seconds)
+      for (let j = k + 1; j < seg.args.length; j++) {
+        const x = seg.args[j];
         if (x === ';' || x === '\\;' || x === '+' || x === '{}' || FIND_EXEC.includes(x)) break;
         inner.push(x);
       }

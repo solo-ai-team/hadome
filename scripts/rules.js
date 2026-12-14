@@ -24,6 +24,87 @@ function withoutRedirects(args) {
 
 const SHELL_TOOLS =new Set(['Bash', 'PowerShell']);
 
+// A one-line program (node -e, python -c, ...) that touches the whole environment object, not one variable by name.
+// For each mention found by `re`, the text right after it (`namedAfter`) says whether only one name is read.
+// Only the text near each mention is read (0.2.13 review: reading everything before it made a long line take
+// time growing with the square of its length, past the hook timeout). Every exception below needs its words to be
+// inside this window, so cutting the window can only stop more, never let more through.
+const NEAR = 200;
+const MAX_MENTIONS = 500; // a one-line program naming the environment this many times is not ordinary; stop it
+function wholeObjectUse(code, re, namedAfter) {
+  re.lastIndex = 0;
+  let m;
+  let count = 0;
+  while ((m = re.exec(code))) {
+    if (++count > MAX_MENTIONS) return true;
+    const from = Math.max(0, m.index - NEAR);
+    const before = code.slice(from, m.index);
+    const end = m.index + m[0].length;
+    const after = code.slice(end, end + NEAR);
+    if (namedAfter.test(after)) continue; // process.env.PORT, os.environ["X"], os.environ.get("X")
+    // "'CI' in process.env" only asks whether one name is set; "for (k in process.env)" walks all of them.
+    // When the window was cut inside what could be a long "for (... in" header, the "for" may be out of sight: stop.
+    const cutInHeader = from > 0 && /^[\s\w$(,]*\bin\s*$/.test(before);
+    if (/\bin\s*$/.test(before) && !cutInHeader && !/\bfor\s*\(?\s*(?:const|let|var)?\s*[\w$]+(?:\s*,\s*[\w$]+)?\s+in\s*$/.test(before)) continue;
+    // "const { PORT } = process.env" takes names; "const { ...all } = process.env" takes everything
+    const destr = /\{([^{}]*)\}\s*=\s*$/.exec(before);
+    if (destr && !destr[1].includes('...')) continue;
+    return true;
+  }
+  return false;
+}
+const JS_NAMED = /^\s*(?:\?\.\s*(?:[A-Za-z_$]|\[)|\.\s*[A-Za-z_$]|\[)/; // .PORT, ?.PORT, ['PORT'], ?.['PORT']
+const jsDumps = (code) => {
+  const c = code.replace(/\bprocess\s*\[\s*(['"`])env\1\s*\]/g, 'process.env');
+  return wholeObjectUse(c, /\b(?:process|Bun)\.env\b/g, JS_NAMED) || /\bDeno\.env\.toObject\s*\(/.test(c);
+};
+const PY_NAMED = /^\s*(?:\[|\.\s*(?:get|setdefault|pop|__getitem__|__contains__)\s*\()/;
+const pyDumps = (code) => {
+  if (wholeObjectUse(code, /\bos\.environb?\b/g, PY_NAMED)) return true;
+  // "from os import ..., environ" in one statement. Looked for per statement from the first "from os import" in it
+  // (one regex over the whole line backtracked from every "from os import" and took time growing with the square).
+  let importsEnviron = false;
+  const fromRe = /\bfrom\s+os\s+import\b/g;
+  const stmtEnd = /[;\n]/g;
+  let f;
+  while (!importsEnviron && (f = fromRe.exec(code))) {
+    stmtEnd.lastIndex = fromRe.lastIndex;
+    const e = stmtEnd.exec(code);
+    const stop = e ? e.index : code.length;
+    importsEnviron = /\benvironb?\b/.test(code.slice(fromRe.lastIndex, stop));
+    fromRe.lastIndex = stop; // a later "from os import" in the same statement sees no more than this one did
+  }
+  if (!importsEnviron) return false;
+  return wholeObjectUse(code.replace(/\bfrom\s+os\s+import\b[^;\n]*/g, ''), /(?<![\w.])environb?\b/g, PY_NAMED);
+};
+const RUBY_NAMED = /^\s*(?:\[|\.\s*(?:fetch|key\?|has_key\?|include\?)\b)/;
+const rubyDumps = (code) => wholeObjectUse(code, /(?<![\w$:.])ENV\b/g, RUBY_NAMED);
+const perlDumps = (code) => /%ENV\b/.test(code); // $ENV{HOME} is one name; %ENV is all of them
+
+// The program text given on the command line, or null when the program runs a file.
+function inlineCode(name, args) {
+  const a = withoutRedirects(args);
+  if (['node', 'bun'].includes(name)) {
+    for (let k = 0; k < a.length; k++) {
+      const w = a[k];
+      const eq = /^--(?:eval|print)=([\s\S]*)$/.exec(w);
+      if (eq) return eq[1] + ' ' + a.slice(k + 1).join(' ');
+      if (w === '--eval' || w === '--print' || /^-[A-Za-z]*[ep][A-Za-z]*$/.test(w)) return a.slice(k + 1).join(' ');
+    }
+    return null;
+  }
+  if (name === 'deno') return a[0] === 'eval' ? a.slice(1).join(' ') : null;
+  if (/^(python[0-9.]*|py|pypy[0-9.]*)$/.test(name)) {
+    const k = a.findIndex((x) => /^-[A-Za-z]*c$/.test(x));
+    return k >= 0 ? a.slice(k + 1).join(' ') : null;
+  }
+  if (name === 'ruby' || name === 'perl') {
+    const k = a.findIndex((x) => /^-[A-Za-z]*[eE]$/.test(x));
+    return k >= 0 ? a.slice(k + 1).join(' ') : null;
+  }
+  return null;
+}
+
 // "git stash <words>": does it take work out of the folder (stash push)? Read the way git does (checked with git 2.54):
 // - the first word that is not an option names the subcommand; with no word, push is assumed ("git stash", "git stash -u")
 // - an option's value is not that word: -m <message> / --message <message> / --pathspec-from-file <file>
@@ -223,16 +304,18 @@ const RULES = [
         let files = args.map((x) => x.replace(/^-[A-Za-z]+=?/, '').replace(/^@/, ''));
         // For a copy, only the source is read ("cp .env.example .env" only writes .env).
         if (COPIERS.has(name)) files = withoutRedirects(args).filter((x) => !x.startsWith('-')).slice(0, -1);
+        // "node -p process.env" is program text, not a file named process.env (env-dump stops it)
+        if (inlineCode(name, args) !== null) files = files.filter((x) => !/(^|=)process\.env$/.test(x));
         return files.some((x) => isEnvFile(x));
       });
     },
   },
   {
     id: 'env-dump',
-    title: '環境変数をまとめて表示する・ファイルに書き出す（env、printenv、Get-ChildItem env:）',
-    why: '環境変数には API キーなどの秘密が入っていることがあり、表示すると会話の記録に、ファイルに書き出すとそのファイルに残ります。',
-    title_en: 'Print or write out all environment variables (env, printenv, Get-ChildItem env:)',
-    why_en: 'Environment variables can hold secrets such as API keys; printing them leaves them in the conversation log, and writing them to a file leaves them in that file.',
+    title: '環境変数をまとめて表示する・ファイルに書き出す（env、printenv、export -p、Get-ChildItem env:、node -e の process.env、python -c の os.environ など）',
+    why: '環境変数には API キーなどの秘密が入っていることがあり、表示すると会話の記録に、ファイルに書き出すとそのファイルに残ります。1 つの名前を指して読む形（printenv HOME、process.env.PORT、os.environ["HOME"]）は止めません。',
+    title_en: 'Print or write out all environment variables (env, printenv, export -p, Get-ChildItem env:, process.env in node -e, os.environ in python -c, ...)',
+    why_en: 'Environment variables can hold secrets such as API keys; printing them leaves them in the conversation log, and writing them to a file leaves them in that file. Reading one variable by name (printenv HOME, process.env.PORT, os.environ["HOME"]) is not stopped.',
     check: ({ tool, segs }) =>
       SHELL_TOOLS.has(tool) &&
       segs.some(({ name, args }) => {
@@ -246,8 +329,31 @@ const RULES = [
         // printenv without a variable name prints all of them ("printenv", "printenv -0").
         if (name === 'printenv') return !helpOnly && plain.every((x) => x.startsWith('-'));
         if (name === 'set' && bare) return true;
-        if (['get-childitem', 'gci', 'dir', 'ls'].includes(name)) return a.some((x) => x === 'env:' || x === 'env:\\' || x === 'env:/');
-        return false;
+        // 0.2.13: "export" / "export -p" and "declare -x" / "declare -p" / "typeset -x" with no name list everything
+        // ("export FOO=bar", "declare -x FOO=bar", "declare -p FOO" name what they touch; "declare -f" lists functions).
+        if (name === 'export') return plain.every((x) => x === '-p');
+        if (name === 'declare' || name === 'typeset') {
+          if (!plain.every((x) => /^[-+][A-Za-z]+$/.test(x))) return false;
+          return bare || plain.some((x) => x.startsWith('-') && (x.includes('x') || x.includes('p')));
+        }
+        if (['get-childitem', 'gci', 'dir', 'ls', 'get-item', 'gi'].includes(name)) {
+          return a.some((x) => ['env:', 'env:\\', 'env:/', 'env:*', 'env:\\*', 'env:/*'].includes(x));
+        }
+        // PowerShell / .NET: [Environment]::GetEnvironmentVariables() (the singular GetEnvironmentVariable('X') names one)
+        const PS_ALL = /^\(?\[(?:system\.)?environment\]::getenvironmentvariables$/;
+        if (PS_ALL.test(name)) return true;
+        // "$e = [Environment]::..." and also "$e=[...]", "$e =[...]", "$e= [...]" (0.2.13 review: no spaces got through)
+        if (name.startsWith('$')) {
+          const assign = [name, ...a.slice(0, 2)].join(' ');
+          if (/^\$[^\s=]+\s*=\s*\(?\[(?:system\.)?environment\]::getenvironmentvariables(?:\s|$)/.test(assign)) return true;
+        }
+        // a one-line program that prints the whole environment object (node -e, python -c, ruby -e, perl -e)
+        const code = inlineCode(name, args);
+        if (code === null) return false;
+        if (['node', 'bun', 'deno'].includes(name)) return jsDumps(code);
+        if (name === 'ruby') return rubyDumps(code);
+        if (name === 'perl') return perlDumps(code);
+        return pyDumps(code);
       }),
   },
   {
@@ -256,10 +362,15 @@ const RULES = [
     why: '中身を確かめないまま、外から取ってきたプログラムを実行します。何が起きるか事前に分かりません。',
     title_en: 'Run a script straight from the internet (curl ... | sh, irm ... | iex)',
     why_en: 'This runs a program downloaded from the internet without looking at it first. There is no way to know what it will do.',
+    // 0.2.13 (#60): the same texts match as before, but each part is read once. The first form started at every "curl"
+    // and read to the end of its command each time, and "sudo" + spaces and "iex" + spaces were tried in every split of the
+    // spaces: a few hundred KB took longer than the 10 s hook timeout, which turns every rule off. Now the first form
+    // starts only at the start of the line or at | ; &, the words after sudo are read word by word, and the spaces around
+    // "(" after iex can be split only one way.
     check: ({ tool, command }) =>
       SHELL_TOOLS.has(tool) &&
-      (/\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;&]*\|\s*(?:(?:sudo|doas|timeout|nice|nohup|env|stdbuf)\b[^|;&]*?\s+)?(sh|bash|zsh|dash|iex|invoke-expression|python3?|node|perl|ruby)(?=$|[\s|;&)'"])/i.test(command) ||
-        /\b(iex|invoke-expression)\b\s*\(?\s*(\(|\$\()?\s*(irm|iwr|invoke-webrequest|invoke-restmethod|\(?new-object\s+net\.webclient)/i.test(command) ||
+      (/(?:^|[|;&])(?=[^|;&]*\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b)[^|;&]*\|\s*(?:(?:sudo|doas|timeout|nice|nohup|env|stdbuf)\b[^\s|;&]*(?:\s+[^\s|;&]+)*?\s+)?(sh|bash|zsh|dash|iex|invoke-expression|python3?|node|perl|ruby)(?=$|[\s|;&)'"])/i.test(command) ||
+        /\b(iex|invoke-expression)\b\s*(?:\(\s*)?(?:(?:\(|\$\()\s*)?(irm|iwr|invoke-webrequest|invoke-restmethod|\(?new-object\s+net\.webclient)/i.test(command) ||
         /\b(sh|bash|zsh)\s+(-c\s+)?["']?\$\(\s*(curl|wget)\b/i.test(command) ||
         /\b(sh|bash|zsh)\s+<\(\s*(curl|wget)\b/i.test(command)),
   },
