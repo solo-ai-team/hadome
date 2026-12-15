@@ -926,6 +926,202 @@ function addSegment(ws, segs, depth, posix) {
   }
 }
 
+// ---- 0.2.14 (#64): a second try for lines that could not be read ----
+// 0.2.13 stops a line with an unclosed "${" (bash does not run it). Two kinds of ordinary lines were caught by that:
+// (1) a here-document at the top of the line whose body is text, not commands ("cat <<'EOF' > a.md" with "${" in the body);
+// (2) PowerShell's escaped dollar ("`${"), which is a plain "$" there, not the start of "${".
+// readAgain() is used only when segments() threw, so a line that was read before is read exactly as before. It returns the
+// segments of the line read the second way, or null (still unreadable). Every part that is not dropped is read as strictly
+// as before, so the second try can only let through text that bash or PowerShell does not run as commands.
+
+// Commands whose input is data or a program in another language, never shell commands. Their output must not go on
+// to another command ("cat <<'EOF' | sh" is not let through: a "|" after the operator gives up).
+// (0.2.14 review: git and sort are not here. git runs commands from its options ("-c alias.x='!sh'"), so only
+// "git commit -F -" is taken, by gitCommitFromStdin; sort runs a program with --compress-program.)
+const HEREDOC_DATA_SINKS = new Set(['cat', 'tee', 'node', 'bun', 'deno', 'python', 'python3', 'py', 'ruby', 'perl', 'jq', 'wc', 'head', 'tail', 'base64']);
+// A program read from the body is checked the way the same program on the command line is ("node - <<'EOF'" with
+// console.log(process.env) is checked like node -e). Only for the second try: the first reading is unchanged.
+const HEREDOC_CODE_FLAG = { node: '-e', bun: '-e', ruby: '-e', perl: '-e', deno: 'eval', python: '-c', python3: '-c', py: '-c' };
+
+// The command that gets the here-document, or '' when it is not one of HEREDOC_DATA_SINKS in a safe form.
+// A program run from the body ("node -", "python3 -") is the body itself; with a program in the words ("python3 -c
+// '...os.system(sys.stdin.read())'", "node script.js") the body is input that the program may run, so it is not dropped.
+// text = the whole simple command (every word to the end of its line, 0.2.14 review: words after the operator count too,
+// "python3 <<'EOF' -c '...'"); the here-document operators themselves are left out.
+function heredocSink(text) {
+  const raw = tokenize(text).filter((t) => typeof t === 'string');
+  const ws = [];
+  for (let j = 0; j < raw.length; j++) {
+    if (/^<<<?-?$/.test(raw[j])) { j++; continue; } // "<< EOF", "<<- EOF", "<<< text"
+    if (raw[j].startsWith('<<')) continue; // "<<EOF", "<<-EOF" (quotes are already taken off)
+    ws.push(raw[j]);
+  }
+  let i = 0;
+  let assigns = 0;
+  while (i < ws.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[i]) || redirectWidth(ws, i))) {
+    if (!redirectWidth(ws, i)) assigns++;
+    i += redirectWidth(ws, i) || 1;
+  }
+  if (i >= ws.length) return '';
+  // 0.2.14 review 2: a setting before the command (NODE_OPTIONS, PERL5OPT, RUBYOPT, LD_PRELOAD, GIT_EDITOR ...) can
+  // make it run something else: the body is kept for every command
+  if (assigns) return '';
+  const name = baseName(ws[i]);
+  if (name === 'git') return !assigns && gitCommitFromStdin(withoutRedirectWords(ws.slice(i + 1))) ? 'git' : '';
+  if (!HEREDOC_DATA_SINKS.has(name)) return '';
+  if (Object.prototype.hasOwnProperty.call(HEREDOC_CODE_FLAG, name)) {
+    const args = withoutRedirectWords(ws.slice(i + 1));
+    if (!args.every((a) => a === '-' || (/^-[A-Za-z]+$/.test(a) && !/[cepr]/i.test(a.slice(1))))) return '';
+  }
+  return name;
+}
+
+// "git commit ... -F -" / "--file=-" / "--file -": the body is the commit message. Not when any word sets config
+// ("-c", "--config-env") or holds "!" (a shell alias), and not with options before "commit" other than -C <dir> / -P.
+function gitCommitFromStdin(args) {
+  if (args.some((a) => /^-c/.test(a) || a.startsWith('--config-env') || a.includes('!'))) return false;
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-')) {
+    if (args[i] === '-C') i += 2;
+    else if (args[i] === '-P' || args[i] === '--no-pager') i++;
+    else return false;
+  }
+  if (args[i] !== 'commit') return false;
+  const r = args.slice(i + 1);
+  // 0.2.14 review 2: only these options after "commit". "-e" / "--edit" (and any option not listed) can open an editor,
+  // and with "export GIT_EDITOR=sh" on an earlier line the body is then run as shell commands.
+  for (let j = 0; j < r.length; j++) {
+    const a = r[j];
+    if ((a === '-F' || a === '--file') && r[j + 1] === '-') { j++; continue; }
+    if (COMMIT_STDIN_OK.has(a) || /^--(?:author|date|cleanup)=/.test(a)) continue;
+    return false;
+  }
+  return r.some((a, j) => a === '-F-' || a === '--file=-' || ((a === '-F' || a === '--file') && r[j + 1] === '-'));
+}
+const COMMIT_STDIN_OK = new Set(['-F-', '--file=-', '-a', '--all', '--allow-empty', '--amend', '--no-edit', '--no-verify', '-n', '-s', '--signoff', '-q', '--quiet']);
+
+// The line with the bodies of top-level here-documents fed to a data command taken out. Returns { text, segs } or null.
+function heredocBodiesOut(cmd) {
+  if (!cmd.includes('<<')) return null;
+  let out = '';
+  let copied = 0; // cmd[copied..] is not yet in out
+  let cmdStart = 0;
+  let pending = [];
+  let found = false;
+  const extra = [];
+  const segs = [];
+  try {
+    for (let k = 0; k < cmd.length; k++) {
+      const c = cmd[k];
+      if (c === '\\') { k++; continue; }
+      if (c === "'" && cmd[k - 1] === '$') { const e = decodeAnsiC(cmd, k).end; if (e >= cmd.length) return null; k = e; continue; }
+      if (c === "'") { const e = cmd.indexOf("'", k + 1); if (e < 0) return null; k = e; continue; }
+      if (c === '"') {
+        for (k++; k < cmd.length && cmd[k] !== '"'; k++) {
+          if (cmd[k] === '\\') k++;
+          else if (cmd[k] === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0) return null; k = e; }
+          else if (cmd[k] === '`') { k++; while (k < cmd.length && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1; if (k >= cmd.length) return null; }
+        }
+        if (k >= cmd.length) return null;
+        continue;
+      }
+      if (c === '$' && cmd[k + 1] === '$') { k++; continue; }
+      if (c === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0) return null; k = e; continue; }
+      if (c === '$' && cmd[k + 1] === '{') { const e = paramEnd(cmd, k); if (e < 0) return null; k = e; continue; }
+      if (c === '`') { k++; while (k < cmd.length && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1; if (k >= cmd.length) return null; continue; }
+      if (c === '#' && startsWord(cmd, k, 0)) { const e = cmd.indexOf('\n', k); if (e < 0) break; k = e - 1; continue; }
+      // groups, subshells and process substitutions ("bash <(cat <<'EOF'") are not read here: give up
+      if (c === '(' || c === ')' || c === '{' || c === '}') return null;
+      if (c === '<' && cmd[k + 1] === '<' && cmd[k + 2] === '<') { k += 2; continue; }
+      if (c === '<' && cmd[k + 1] === '<') {
+        const m = HEREDOC_OP.exec(cmd.slice(k, k + 4096));
+        if (!m) return null;
+        if (m[3] != null && !PLAIN_DELIM.test(m[3])) return null;
+        pending.push({ delim: heredocDelim(m), quoted: m[1] != null || m[2] != null || m[3].startsWith('\\') });
+        k += m[0].length - 1;
+        continue;
+      }
+      if (c === '|' || c === '&' || c === ';') {
+        if (pending.length) return null; // "cat <<'EOF' | sh", "cat <<'EOF' && x": the rest of the line is not read here
+        cmdStart = k + 1;
+        continue;
+      }
+      if (c === '\n') {
+        // the command that gets the bodies: every word of this simple command (a "|", ";" or "&" after an operator gave up above)
+        const sink = pending.length ? heredocSink(cmd.slice(cmdStart, k)) : '';
+        cmdStart = k + 1;
+        if (!pending.length) continue;
+        let e = k; // the line break before the next body line
+        for (const h of pending) {
+          const bodyStart = e + 1;
+          for (;;) {
+            const next = cmd.indexOf('\n', e + 1);
+            const line = cmd.slice(e + 1, next < 0 ? cmd.length : next);
+            const bare = line.replace(/^\t+/, '').replace(/\r$/, '');
+            if (bare === h.delim) {
+              const body = cmd.slice(bodyStart, e + 1);
+              if (sink) {
+                found = true;
+                out += cmd.slice(copied, bodyStart);
+                copied = next < 0 ? cmd.length : next + 1;
+                if (!h.quoted) extra.push(...substitutions(body)); // "<<EOF" still runs $(...) and `...` in the body
+                if (Object.prototype.hasOwnProperty.call(HEREDOC_CODE_FLAG, sink)) segs.push({ name: sink, args: [HEREDOC_CODE_FLAG[sink], body] });
+              }
+              e = next < 0 ? cmd.length : next;
+              break;
+            }
+            if (next < 0) return null; // no end line
+            e = next;
+          }
+        }
+        pending = [];
+        k = e - 1 >= k ? e - 1 : k; // go on from the line break after the last end line
+        continue;
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (!found || pending.length) return null;
+  out += cmd.slice(copied);
+  return { text: [out, ...extra].join('\n'), segs };
+}
+
+// PowerShell: "`$" is a plain dollar (outside single quotes, where ` is not an escape). Only "`${" is changed, to "`_{",
+// so "$(" and every other part is read as before.
+function psEscapedDollarOut(cmd) {
+  let out = '';
+  let single = false;
+  for (let k = 0; k < cmd.length; k++) {
+    const c = cmd[k];
+    if (c === "'") single = !single;
+    else if (!single && c === '`' && k + 1 < cmd.length) {
+      out += c + (cmd[k + 1] === '$' && cmd[k + 2] === '{' ? '_' : cmd[k + 1]);
+      k++;
+      continue;
+    }
+    out += c;
+  }
+  return out === cmd ? null : out;
+}
+
+function readAgain(tool, cmd) {
+  try {
+    if (tool === 'Bash') {
+      const h = heredocBodiesOut(cmd);
+      return h ? [...segments(h.text), ...h.segs] : null;
+    }
+    // "<<" is not PowerShell (a here-document is a bash line sent to the wrong tool): kept stopped as before
+    if (tool === 'PowerShell' && !cmd.includes('<<')) {
+      const t = psEscapedDollarOut(cmd);
+      return t ? segments(t) : null;
+    }
+  } catch {
+    // still unreadable
+  }
+  return null;
+}
+
 // .env style secret files: ".env", ".env.local", ".env.production", "prod.env" ... but not the shareable templates.
 const ENV_TEMPLATE = /\.(example|sample|template|dist|defaults?|schema)$/i;
 function isEnvFile(p) {
@@ -971,6 +1167,7 @@ module.exports = {
   writeAtomic,
   tokenize,
   segments,
+  readAgain,
   baseName,
   isEnvFile,
   // value-taking option lists, for the tests that compare them with the CLIs' --help (test/cli-help/)

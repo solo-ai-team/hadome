@@ -5,7 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { readStdinJson, projectDir, appendEvent, segments, pickLang, DATA_DIR_NAME } = require('./lib');
+const { readStdinJson, projectDir, appendEvent, segments, readAgain, pickLang, DATA_DIR_NAME } = require('./lib');
 const { RULES } = require('./rules');
 
 const ALLOW_FILE = 'allow.json';
@@ -216,10 +216,14 @@ function decide(input) {
   // 0.2.13: so is a line with an unclosed "${" outside quotes (bash does not run it either).
   let segs = [];
   let unreadable = false;
+  // 0.2.14 (#64): before stopping, read once more without here-document bodies that are only text (Bash) and with
+  // PowerShell's escaped "`${" read as a plain dollar (lib.js readAgain). Still unreadable: stopped as before.
   try {
     segs = command ? segments(command) : [];
   } catch {
-    unreadable = true;
+    const again = readAgain(tool, command);
+    if (again) segs = again;
+    else unreadable = true;
   }
   const ctx = {
     tool,

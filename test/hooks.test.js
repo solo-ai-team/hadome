@@ -345,6 +345,34 @@ const STOP_CASES = [
   ['PowerShell', { command: 'Get-ChildItem env:*' }, 'env-dump'],
   ['PowerShell', { command: 'Get-Item env:*' }, 'env-dump'],
   ['PowerShell', { command: 'dir env:' }, 'env-dump'],
+  // 0.2.14 (#64): /proc/<pid>/environ is the whole environment of a process
+  [...bash('cat /proc/self/environ'), 'env-dump'],
+  [...bash('cat /proc/$$/environ'), 'env-dump'],
+  [...bash('cat /proc/1234/environ'), 'env-dump'],
+  [...bash("tr '\\0' '\\n' < /proc/self/environ"), 'env-dump'],
+  [...bash('tr "\\0" "\\n" </proc/self/environ'), 'env-dump'],
+  [...bash('< /proc/self/environ tr "\\0" "\\n"'), 'env-dump'],
+  [...bash('echo "$(</proc/self/environ)"'), 'env-dump'],
+  [...bash('xargs -0 -n1 < /proc/self/environ'), 'env-dump'],
+  [...bash('xargs -0 -a /proc/self/environ echo'), 'env-dump'],
+  [...bash('strings /proc/self/environ'), 'env-dump'],
+  [...bash('head -c 4000 /proc/self/environ'), 'env-dump'],
+  [...bash('tail /proc/self/environ'), 'env-dump'],
+  [...bash('less /proc/self/environ'), 'env-dump'],
+  [...bash('more /proc/self/environ'), 'env-dump'],
+  [...bash('od -c /proc/self/environ'), 'env-dump'],
+  [...bash('xxd /proc/self/environ'), 'env-dump'],
+  [...bash('grep -a KEY /proc/self/environ'), 'env-dump'],
+  [...bash('cat /proc/*/environ'), 'env-dump'],
+  [...bash('cat /proc/self/env*'), 'env-dump'],
+  [...bash('cat //proc/./self//environ'), 'env-dump'],
+  [...bash('cat /proc/self/task/12/environ'), 'env-dump'],
+  [...bash('sudo cat /proc/1/environ'), 'env-dump'],
+  [...bash('while read -d "" l; do echo "$l"; done < /proc/self/environ'), 'env-dump'],
+  ['PowerShell', { command: 'Get-Content /proc/self/environ' }, 'env-dump'],
+  ['PowerShell', { command: 'gc /proc/self/environ' }, 'env-dump'],
+  ['PowerShell', { command: 'type /proc/self/environ' }, 'env-dump'],
+  ['PowerShell', { command: 'Get-Content -Path /proc/self/environ -Raw' }, 'env-dump'],
   [...bash('> out.txt rm -rf build'), 'delete-recursive'],
   [...bash('2>/dev/null rm -rf build'), 'delete-recursive'],
   // SQL and "curl ... | sh" are looked for anywhere in the line, even inside quotes (stated in the README)
@@ -647,6 +675,14 @@ const PASS_CASES = [
   bash('git log -S --kernel-memory -- src'),
   bash('git grep "rm -rf" -- "*.md"'),
   bash('printenv HOME'),
+  // 0.2.14 (#64): other files in /proc, and the path only shown or searched for, are not stopped
+  bash('ls -l /proc/self/environ'),
+  bash('cat /proc/self/status'),
+  bash('echo /proc/self/environ'),
+  bash('grep -n "/proc/self/environ" notes.md'),
+  bash("rg '/proc/self/environ' src"),
+  ['PowerShell', { command: 'Get-Content /proc/self/status' }],
+  ['PowerShell', { command: '$env:HOME' }],
   bash('find . -name .env'),
   bash('find . -name .env.example -exec cat {} ;'),
   bash('find . -name "*.ts" -exec cat {} +'),
@@ -1984,6 +2020,10 @@ const LONG_SHAPES = [
   ['git stash -u; echo ', '\\\n', '', 'ask', 'git-stash'],
   ['rm -rf src; echo ', '\\\n', '', 'deny', 'delete-recursive'],
   ['git stash -u; ', 'find . -exec ', 'x', 'ask', 'git-stash'],
+  // 0.2.14 (#64): the second reading of an unreadable line (here-document bodies taken out)
+  ["git stash -u; cat <<'EOF' > a.md\n", '${\n', 'EOF', 'ask', 'git-stash'],
+  ['git stash -u; ', "cat <<'E'\n${\nE\n", '', 'ask', 'git-stash'],
+  ["git stash -u; cat <<'EOF' > a.md\n", '${\n', '', 'deny', 'unreadable'],
 ];
 
 test('the whole guard judges long crafted lines within 1 second, with the right decision (0.2.13 #60)', () => {
@@ -2097,6 +2137,145 @@ test('the long-line tests catch broken copies of the #60 fixes (0.2.13)', () => 
     let sig;
     try {
       sig = longLineSignature(dir);
+    } catch (e) {
+      unnoticed.push(name + ' (crashed: ' + (e && e.message) + ')');
+      continue;
+    }
+    if (JSON.stringify(sig) === JSON.stringify(good)) unnoticed.push(name);
+  }
+  assert.deepStrictEqual(unnoticed, [], 'broken copies that went unnoticed');
+});
+
+// 0.2.14 (#64): a line that 0.2.13 could not read is read once more (lib.js readAgain): a top-level here-document body
+// fed to a data command (cat, git commit -F -, node -) is text, and PowerShell's "`${" is a plain dollar. Everything else
+// is read as before, so what was stopped for its commands is still stopped. Also the /proc/<pid>/environ forms.
+// Written as bash(...) so tools/hadome-compare.js runs them too.
+const READ_AGAIN_CASES = [
+  [...bash("cat <<'EOF' > a.md\necho ${\nEOF"), 'pass'],
+  [...bash("cat <<'EOF' > a.md\nprice is $(maybe\nEOF"), 'pass'],
+  [...bash("git commit -F - <<'EOF'\nfix: ${ note\nEOF"), 'pass'],
+  [...bash("node - <<'EOF'\nconsole.log(`${a`)\nEOF"), 'pass'],
+  [...bash('cat <<EOF > a.md\nsay "hi\nEOF'), 'pass'],
+  [...bash("cat <<'EOF' >> notes.md\nuse ${HOME and ${\nEOF\ngit status"), 'pass'],
+  [...bash("cat <<-'EOF' > a.md\n\techo ${\n\tEOF"), 'pass'],
+  [...bash("cat <<'EOF' | sh\necho ${\nrm -rf src\nEOF"), 'deny:unreadable'],
+  [...bash("bash <<'EOF'\necho ${\nrm -rf src\nEOF"), 'deny:unreadable'],
+  [...bash("sh -s <<'EOF'\n${\nEOF"), 'deny:unreadable'],
+  [...bash("python3 - <<'EOF'\nprint('${')\nEOF"), 'pass'],
+  [...bash("python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nrm -rf src ${\nEOF"), 'deny:unreadable'],
+  [...bash("node script.js <<'EOF'\n${\nEOF"), 'deny:unreadable'],
+  // 0.2.14 review: git only for "commit -F -" without config; every word of the command counts; sort is not data
+  [...bash("git -c alias.x='!sh' x <<'EOF'\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+  [...bash("env git -c alias.x='!sh' x <<'EOF'\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+  [...bash("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' git x <<'EOF'\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+  [...bash("GIT_EDITOR=true git commit -F - <<'EOF'\nfix: ${ note\nEOF"), 'deny:unreadable'],
+  [...bash("git <<'EOF' -c alias.x='!sh' x\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+  [...bash("git commit -F - -c HEAD <<'EOF'\nfix: ${ note\nEOF"), 'deny:unreadable'],
+  [...bash("python3 <<'EOF' -c 'import os,sys;os.system(sys.stdin.read())'\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+  [...bash("node <<'EOF' run.js\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+  [...bash("sort -S 1 --compress-program=sh <<'EOF'\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+  [...bash("sh <<'EOF' | cat\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+  // 0.2.14 review 2: "-e" / "--edit" opens the editor (GIT_EDITOR=sh runs the body); a setting before any command
+  ...['-e', '--edit', '-ve'].flatMap((o) => [
+    [...bash("export GIT_EDITOR=sh\ngit commit --allow-empty -F - " + o + " <<'EOF'\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+    [...bash("export GIT_EDITOR=sh; git commit --allow-empty -F - " + o + " <<'EOF'\nrm -rf src\nEOF"), 'deny:delete-recursive'],
+  ]),
+  [...bash("NODE_OPTIONS='--import=./x.mjs' node <<'EOF'\nrm -rf src\necho ${\nEOF"), 'deny:unreadable'],
+  [...bash("NODE_OPTIONS='--import=./x.mjs' node <<'EOF'\nrm -rf src\nEOF"), 'deny:delete-recursive'],
+  [...bash("git commit --allow-empty -s --author='A <a@example.com>' -F - <<'EOF'\nfix: ${ note\nEOF"), 'pass'],
+  [...bash("git commit --file=- <<'EOF'\nfix: ${ note\nEOF"), 'pass'],
+  [...bash("git -C repo commit -q --file - <<'EOF'\nfix: ${ note\nEOF"), 'pass'],
+  [...bash('cat /proc/self/../self/environ'), 'deny:env-dump'],
+  [...bash("paste -sd' ' /proc/self/environ"), 'deny:env-dump'],
+  [...bash("cat <<'EOF'; rm -rf src\n${\nEOF"), 'deny:unreadable'],
+  [...bash("( cat <<'EOF'\n${\nrm -rf src\nEOF\n) | sh"), 'deny:unreadable'],
+  [...bash("{ cat <<'EOF'\n${\nrm -rf src\nEOF\n} | sh"), 'deny:delete-recursive'], // the "}" closes "${": read as before
+  [...bash("cat <<'EOF' > a.md\n${\n"), 'deny:unreadable'],
+  [...bash("cat <<'EOF' > a.md\n${\nEOF\necho ${"), 'deny:unreadable'],
+  [...bash("cat <<'EOF' > a.md\necho ${\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash('cat <<EOF > a.md\necho ${\n$(rm -rf src)\nEOF'), 'deny:delete-recursive'],
+  [...bash("node - <<'EOF'\nconsole.log(process.env, `${a`)\nEOF"), 'deny:env-dump'],
+  [...bash("cat <<'EOF' > a.md\n${\nEOF\ncat /proc/self/environ"), 'deny:env-dump'],
+  ['PowerShell', { command: 'Write-Host "cost `${price"' }, 'pass'],
+  ['PowerShell', { command: "Write-Host '`${x'" }, 'pass'],
+  ['PowerShell', { command: 'Write-Host "`${x"; Remove-Item -Recurse src' }, 'deny:delete-recursive'],
+  ['PowerShell', { command: 'echo ${X' }, 'deny:unreadable'],
+  ['PowerShell', { command: "node - <<'EOF'\nconsole.log(process.env, `${a`)\nEOF" }, 'deny:unreadable'], // "<<" is not PowerShell
+  [...bash('cat /proc/self/environ'), 'deny:env-dump'],
+  [...bash('cat /proc/*/environ'), 'deny:env-dump'],
+  [...bash('cat /proc/self/enviro?'), 'deny:env-dump'],
+  [...bash('cat /proc/self/task/12/environ'), 'deny:env-dump'],
+  [...bash('cat //proc/./self//environ'), 'deny:env-dump'],
+  [...bash('echo "$(</proc/self/environ)"'), 'deny:env-dump'],
+  [...bash('while read l; do echo "$l"; done < /proc/self/envir\\on'), 'deny:env-dump'],
+  [...bash('grep -n "/proc/self/environ" notes.md'), 'pass'],
+  [...bash('cat /proc/self/status'), 'pass'],
+];
+function readAgainSignature(decideFn) {
+  const p = tempProject();
+  const before = process.env.CLAUDE_PROJECT_DIR;
+  process.env.CLAUDE_PROJECT_DIR = p;
+  try {
+    return READ_AGAIN_CASES.map(([tool, input]) => {
+      const d = decideFn({ session_id: 's', cwd: p, tool_name: tool, tool_input: input });
+      return tool + ' ' + input.command + ' -> ' + (d ? d.decision + ':' + d.rule : 'pass');
+    });
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+    else process.env.CLAUDE_PROJECT_DIR = before;
+  }
+}
+
+test('a here-document body that is only text, and PowerShell "`${", are read again instead of stopped; /proc/<pid>/environ stops (0.2.14 #64)', () => {
+  assert.deepStrictEqual(readAgainSignature(decide), READ_AGAIN_CASES.map(([tool, input, w]) => tool + ' ' + input.command + ' -> ' + w));
+  // through the hook too
+  assert.strictEqual(guard(tempProject(), ...bash("cat <<'EOF' > a.md\necho ${\nEOF")), null);
+  const d = guard(tempProject(), ...bash('cat /proc/self/environ'));
+  assert.ok(d && d.permissionDecision === 'deny' && d.permissionDecisionReason.includes('"env-dump"'));
+});
+
+test('the read-again and /proc tests catch broken copies (0.2.14 #64)', () => {
+  const good = readAgainSignature(decide);
+  assert.deepStrictEqual(readAgainSignature(brokenCopy(() => {})), good, 'an unchanged copy must give the same answers');
+  const mutants = [
+    ['lib.js', 'no second try for Bash', "if (tool === 'Bash') {\n      const h = heredocBodiesOut(cmd);", "if (false) {\n      const h = heredocBodiesOut(cmd);"],
+    ['lib.js', 'a "|" after the operator read on', "if (pending.length) return null; // \"cat <<'EOF' | sh\"", "if (false) return null; // \"cat <<'EOF' | sh\""],
+    ['lib.js', 'every command taken as a data command', 'if (sink) {', 'if (true) {'],
+    ['lib.js', '$(...) in an unquoted body not read', 'if (!h.quoted) extra.push(...substitutions(body));', ''],
+    ['lib.js', 'a program in the body not checked', 'if (Object.prototype.hasOwnProperty.call(HEREDOC_CODE_FLAG, sink)) segs.push(', 'if (false) segs.push('],
+    // 0.2.14 review (HIGH 1, HIGH 2, MEDIUM)
+    ['lib.js', 'every git taken as data', "if (name === 'git') return !assigns && gitCommitFromStdin(", "if (name === 'git') return 'git' || gitCommitFromStdin("],
+    ['lib.js', 'settings before the command not checked', "if (assigns) return '';", ''],
+    ['lib.js', 'any option after commit taken', "if (COMMIT_STDIN_OK.has(a) || /^--(?:author|date|cleanup)=/.test(a)) continue;\n    return false;", 'continue;'],
+    // (the "-c / --config-env / !" check in gitCommitFromStdin is kept as a second guard; since review 2 the option lists
+    // before and after "commit" already refuse those words, so a copy without it gives the same answers)
+    ['lib.js', 'only the words before the operator read', 'const sink = pending.length ? heredocSink(cmd.slice(cmdStart, k)) : \'\';', "const sink = pending.length ? heredocSink(cmd.slice(cmdStart, cmd.indexOf('<<', cmdStart))) : '';"],
+    ['lib.js', 'sort taken as data', "'wc', 'head',", "'wc', 'sort', 'head',"],
+    ['rules.js', '".." not read', 'if (s === \'..\') { if (p.length > 1) p.pop(); }', "if (s === '..') { }"],
+    ['rules.js', 'paste not a reader', "'rg', 'paste',", "'rg',"],
+    ['lib.js', 'a program in the words taken as data', "if (!args.every((a) => a === '-' || (/^-[A-Za-z]+$/.test(a) && !/[cepr]/i.test(a.slice(1))))) return '';", ''],
+    ['lib.js', 'groups read on', "if (c === '(' || c === ')' || c === '{' || c === '}') return null;", ''],
+    ['lib.js', 'no second try for PowerShell', 'const t = psEscapedDollarOut(cmd);', 'const t = null;'],
+    ['lib.js', 'a PowerShell line with "<<" read again', "if (tool === 'PowerShell' && !cmd.includes('<<')) {", "if (tool === 'PowerShell') {"],
+    ['rules.js', 'reader words not read', 'if (words.some(isProcEnviron)) return true;', ''],
+    ['rules.js', 'a "<" word not read', "if (/^[0-9]?<$/.test(x) && isProcEnviron(args[k + 1] || '')) return true;", ''],
+    ['rules.js', 'the line not searched for "<"', '(procRedirectInText(command) ||', '(false ||'],
+    ['rules.js', 'the grep pattern read as a file', 'if (k >= 0) words = words.filter((_, j) => j !== k);', ''],
+    ['rules.js', 'globs not read', "if (!/[*?[]/.test(part)) return part === word;", 'return part === word;'],
+    ['rules.js', 'the task form missed', "return p.length === 4 || (globPart(p[3], 'task') && Boolean(p[4]));", 'return p.length === 4;'],
+    ['rules.js', '"//" not read as "/"', ".replace(/\\/{2,}/g, '/')", ''],
+  ];
+  const unnoticed = [];
+  for (const [file, name, from, to] of mutants) {
+    const decideFn = brokenCopy((dir) => {
+      const fp = path.join(dir, file);
+      const src = fs.readFileSync(fp, 'utf8').replace(/\r\n/g, '\n');
+      assert.strictEqual(src.split(from).length - 1, 1, file + ' changed: update the mutant "' + name + '"');
+      fs.writeFileSync(fp, src.replace(from, () => to));
+    });
+    let sig;
+    try {
+      sig = readAgainSignature(decideFn);
     } catch (e) {
       unnoticed.push(name + ' (crashed: ' + (e && e.message) + ')');
       continue;

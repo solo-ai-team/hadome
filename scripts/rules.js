@@ -105,6 +105,64 @@ function inlineCode(name, args) {
   return null;
 }
 
+// 0.2.14 (#64): /proc/<pid>/environ holds the whole environment of a process (NUL-separated), so reading it is the same
+// as "env". "/proc/self/environ", "/proc/$$/environ", "/proc/123/environ", "/proc/self/task/1/environ" and glob forms
+// ("/proc/*/environ", "/proc/self/env*") are matched; "//" and "/./" are read as "/".
+const globPart = (part, word) => {
+  if (!/[*?[]/.test(part)) return part === word;
+  const re = part.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.').replace(/\[!/g, '[^');
+  try {
+    return new RegExp('^' + re + '$').test(word);
+  } catch {
+    return true; // a pattern we cannot read: take it as matching (stop rather than let through)
+  }
+};
+function isProcEnviron(word) {
+  const w = String(word).replace(/\/(?:\.\/)+/g, '/').replace(/\/{2,}/g, '/');
+  if (!w.startsWith('/')) return false;
+  // "/proc/self/../self/environ": ".." takes off the part before it (0.2.14 review)
+  const p = []; // ['', 'proc', <pid>, ('task', <tid>,) 'environ']
+  for (const s of w.split('/')) {
+    if (s === '..') { if (p.length > 1) p.pop(); } else if (s !== '.') p.push(s);
+  }
+  if (p.length !== 4 && p.length !== 6) return false;
+  if (!globPart(p[1], 'proc') || !p[2] || !globPart(p[p.length - 1], 'environ')) return false;
+  return p.length === 4 || (globPart(p[3], 'task') && Boolean(p[4]));
+}
+// Commands that print or copy a file named in their words (Bash and PowerShell). grep-like ones take a pattern first.
+const PROC_READERS = new Set([
+  'cat', 'head', 'tail', 'tr', 'strings', 'xargs', 'less', 'more', 'od', 'xxd', 'hexdump', 'nl', 'bat', 'tac', 'sort', 'uniq',
+  'cut', 'awk', 'sed', 'base64', 'cp', 'dd', 'jq', 'grep', 'egrep', 'fgrep', 'rg', 'paste', 'rev', 'fold', 'iconv',
+  'type', 'get-content', 'gc', 'copy', 'copy-item', 'select-string', 'sls',
+]);
+const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg']);
+// A redirection that reads the file: "< /proc/self/environ", "</proc/self/environ", "0< ...". The word after "<" is checked
+// in the words of a command; a command made only of the redirection ("$(</proc/self/environ)") has no words, so the
+// line itself is also searched.
+const PROC_REDIRECT_TEXT = /(?:^|[^<])[0-9]?<\s*['"]?(\/[^\s'"<>|;&()]*\/environ)(?![\w.-])/g;
+function readsProcEnviron(name, args) {
+  for (let k = 0; k < args.length; k++) {
+    const x = args[k];
+    if (/^[0-9]?<$/.test(x) && isProcEnviron(args[k + 1] || '')) return true;
+    if (/^[0-9]?<[^<&]/.test(x) && isProcEnviron(x.replace(/^[0-9]?</, ''))) return true;
+  }
+  if (PROC_READERS.has(name)) {
+    let words = args.map((x) => x.replace(/^-{1,2}[A-Za-z-]+[:=]/, '').replace(/^(?:if|of)=/, ''));
+    if (PATTERN_FIRST.has(name) && !args.some((x) => /^-[A-Za-z]*[ef]$|^--(?:regexp|file)\b/.test(x))) {
+      const k = words.findIndex((x, j) => !args[j].startsWith('-'));
+      if (k >= 0) words = words.filter((_, j) => j !== k); // "grep -n /proc/self/environ notes.md" searches for the text
+    }
+    if (words.some(isProcEnviron)) return true;
+  }
+  return false;
+}
+function procRedirectInText(command) {
+  PROC_REDIRECT_TEXT.lastIndex = 0;
+  let m;
+  while ((m = PROC_REDIRECT_TEXT.exec(command))) if (isProcEnviron(m[1])) return true;
+  return false;
+}
+
 // "git stash <words>": does it take work out of the folder (stash push)? Read the way git does (checked with git 2.54):
 // - the first word that is not an option names the subcommand; with no word, push is assumed ("git stash", "git stash -u")
 // - an option's value is not that word: -m <message> / --message <message> / --pathspec-from-file <file>
@@ -312,13 +370,16 @@ const RULES = [
   },
   {
     id: 'env-dump',
-    title: '環境変数をまとめて表示する・ファイルに書き出す（env、printenv、export -p、Get-ChildItem env:、node -e の process.env、python -c の os.environ など）',
+    title: '環境変数をまとめて表示する・ファイルに書き出す（env、printenv、export -p、Get-ChildItem env:、node -e の process.env、python -c の os.environ、cat /proc/self/environ など）',
     why: '環境変数には API キーなどの秘密が入っていることがあり、表示すると会話の記録に、ファイルに書き出すとそのファイルに残ります。1 つの名前を指して読む形（printenv HOME、process.env.PORT、os.environ["HOME"]）は止めません。',
-    title_en: 'Print or write out all environment variables (env, printenv, export -p, Get-ChildItem env:, process.env in node -e, os.environ in python -c, ...)',
+    title_en: 'Print or write out all environment variables (env, printenv, export -p, Get-ChildItem env:, process.env in node -e, os.environ in python -c, cat /proc/self/environ, ...)',
     why_en: 'Environment variables can hold secrets such as API keys; printing them leaves them in the conversation log, and writing them to a file leaves them in that file. Reading one variable by name (printenv HOME, process.env.PORT, os.environ["HOME"]) is not stopped.',
-    check: ({ tool, segs }) =>
+    check: ({ tool, command, segs }) =>
       SHELL_TOOLS.has(tool) &&
+      (procRedirectInText(command) ||
       segs.some(({ name, args }) => {
+        // 0.2.14 (#64): reading /proc/<pid>/environ ("cat /proc/self/environ", "xargs -0 < /proc/self/environ")
+        if (readsProcEnviron(name, args)) return true;
         const a = lower(args);
         const plain = lower(withoutRedirects(args)); // "printenv 2>&1" still prints everything
         const bare = plain.length === 0;
@@ -354,7 +415,7 @@ const RULES = [
         if (name === 'ruby') return rubyDumps(code);
         if (name === 'perl') return perlDumps(code);
         return pyDumps(code);
-      }),
+      })),
   },
   {
     id: 'pipe-to-shell',
