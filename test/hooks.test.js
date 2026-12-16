@@ -489,7 +489,7 @@ const STOP_CASES = [
   [...bash('x="$(sh <<B; cat <<A\nrm -rf src\nB\nhi\nA\n)"'), 'delete-recursive'],
   [...bash('x="$(cat <<E.F\nhi\nE.F\nrm -rf src\n)"'), 'delete-recursive'],
   [...bash('x="$(cat <<END-X\nhi\nEND-X\ngit reset --hard\n)"'), 'git-discard'],
-  [...bash('x="$(cat <<EOF\nhi\n)"; rm -rf src'), 'delete-recursive'],
+  // (0.2.16 #68: 'x="$(cat <<EOF\nhi\n)"; rm -rf src' moved to SPLIT_CASES: an unclosed "$(" with "<<" is now unreadable)
   // an unquoted delimiter: bash runs $(...) and `...` in the body
   [...bash('x="$(cat <<EOF\n$(rm -rf src)\nEOF\n)"'), 'delete-recursive'],
   [...bash('x="$(cat <<EOF\n`git push --force`\nEOF\n)"'), 'git-force-push'],
@@ -2172,7 +2172,9 @@ const LONG_SHAPES = [
   ['echo $(', '<<E$('.repeat(204) + '"' + 'x'.repeat(20000), ')\nrm -rf src', 'deny', 'unreadable'],
   ['echo $(', '<<E$('.repeat(50) + '"' + 'x'.repeat(20000), ')\nrm -rf src', 'deny', 'unreadable'],
   ['git stash -u; ', '((<<a=', '\ny', 'deny', 'unreadable'], // arithmetic looked for before each "<<" that is not plain
-  ['git stash -u; x=', '$((1<<$n))', '\ny', 'ask', 'git-stash'],
+  // 0.2.16 (#68): "<<" in "$((...))" with anything after the "$(" is stopped too (as "((...))" and "$[...]")
+  ['git stash -u; x=', '$((1<<$n))', '\ny', 'deny', 'unreadable'],
+  ['git stash -u; x=', '`cat <<E`', '\ny', 'deny', 'unreadable'],
 ];
 
 test('the whole guard judges long crafted lines within 1 second, with the right decision (0.2.13 #60)', () => {
@@ -2527,8 +2529,12 @@ const SPLIT_CASES = [
   // #66 review 4: "<<" in arithmetic is no longer told apart (the search for it let real here-documents through).
   // "$((...))" is read as "$(" and still passes; "((...))" and "$[...]" pass on one line, and are stopped with lines after
   // (4 of 12,603 Bash commands on the review PC had them, 3 of those hadome's own tests)
-  [...bash("x=$((1<<$n))\necho $x"), 'pass'],
-  [...bash("x=$((1<<$n))\ngit status"), 'pass'],
+  // 0.2.16 (#68): "$((...))" with lines after is stopped too now. It is read as "$(" + "(", and an operator whose body
+  // is not in the "$(" with anything after it is stopped (findClose may end a "$(" where bash does not:
+  // ": $(true; (( ( $(case a in a) ;; esac) <<EOF )) )" + "it's" + "EOF" + ")" + "rm -rf src"). One line still passes.
+  [...bash("x=$((1<<$n))\necho $x"), 'deny:unreadable'],
+  [...bash("x=$((1<<$n))\ngit status"), 'deny:unreadable'],
+  [...bash("x=$((1<<$n))"), 'pass'],
   [...bash("((x<<=1))"), 'pass'],
   [...bash("x=$[1<<$n]"), 'pass'],
   [...bash("((x<<=1))\necho $x"), 'deny:unreadable'],
@@ -2600,6 +2606,33 @@ const SPLIT_CASES = [
   // inside "((...))"
   [...bash("echo a((b <<E$(y) ))\nit's\nE$(y)\nrm -rf src"), 'deny:unreadable'],
   [...bash("((x <<E$(y) #))\nit's\nE$(y)\nrm -rf src"), 'deny:unreadable'],
+  // 0.2.16 (#68, review 6 HIGH): a here-document in backquotes was skipped unread, and its body's open quote swallowed
+  // the first reading. bash 5.3.9 runs the rm in each (tools/hadome-heredoc-bash.js: heads x containers). "<<" in
+  // backquotes with anything after them is stopped (in double quotes: after the closing '"')
+  [...bash(": `cat <<EOF\nit's\nEOF\n`\nrm -rf src"), 'deny:unreadable'],
+  ...['EOF', "'EOF'", '"EOF"', '\\EOF', 'E"O"F'].map((w) => [...bash(': `cat <<' + w + "\n\tEOF\nit's\nEOF\n`\nrm -rf src"), 'deny:unreadable']),
+  [...bash("x=`cat <<EOF\n\tEOF\nit's\nEOF\n`; rm -rf src"), 'deny:unreadable'],
+  [...bash("echo `cat <<EOF\n\tEOF\nit's\nEOF\n` && rm -rf src"), 'deny:unreadable'],
+  [...bash(": `cat <<EOF\nEOF\nit's\n`\nrm -rf src"), 'deny:unreadable'], // the inside is a syntax error, the rm still runs
+  [...bash("cat <<A\nhi\nA\n: `cat <<EOF\nit's\nEOF\n`\nrm -rf src"), 'deny:unreadable'], // read again (heredocBodiesOut)
+  [...bash(": \"`cat <<EOF\nit's\nEOF\n`\"\nrm -rf src"), 'deny:unreadable'],
+  // the "$(" container of the same tool: findClose gave up or ended the "$(" early, and the first reading stayed
+  [...bash(": $(: `cat <<EOF\nit's\n`)\nrm -rf src"), 'deny:unreadable'],
+  [...bash(": $(: $[ 1 <<2 ] <<EOF\nit's\nEOF\n)\nrm -rf src"), 'deny:unreadable'],
+  [...bash(": $(true; (( ( $(case a in a) ;; esac) <<EOF )) )\nit's\nEOF\n)\nrm -rf src"), 'deny:unreadable'],
+  [...bash(": $(: `(( ( $(case a in a) ;; esac) <<EOF )) )\nit's\nEOF\n`)\nrm -rf src"), 'deny:unreadable'], // an open "`" in it
+  [...bash('x="$(cat <<EOF\nhi\n)"; rm -rf src'), 'deny:unreadable'], // bash: a syntax error, the rm does not run
+  // stopped now though they look fine (stopping is the safe side; "$(" passes the same here-documents)
+  [...bash("x=`cat <<EOF\nit's fine\nEOF\n`\ngit status"), 'deny:unreadable'],
+  [...bash("x=`cat <<EOF\nhi\nEOF\n`; git status"), 'deny:unreadable'],
+  [...bash("git commit -m \"`cat <<'EOF'\nfix\nEOF\n`\"\ngit status"), 'deny:unreadable'],
+  [...bash("x=$(echo `cat <<EOF\nhi\nEOF\n`)\ngit status"), 'deny:unreadable'],
+  // nothing after the backquotes: the first reading stays
+  [...bash("x=`cat <<EOF\nhi\nEOF\n`"), 'pass'],
+  [...bash("git commit -m \"`cat <<'EOF'\nfix\nEOF\n`\""), 'pass'],
+  [...bash("x=$(echo `cat <<EOF\nhi\nEOF\n`)"), 'pass'],
+  [...bash("echo `date` <<EOF\nhi\nEOF\ngit status"), 'pass'],
+  [...bash("x=$(cat <<EOF\nhi\nEOF\n); git status"), 'pass'],
   ['PowerShell', { command: "$t = @'\nit's fine\n'@\nRemove-Item -Recurse -Force src" }, 'deny:delete-recursive'],
   ['PowerShell', { command: '$t = @"\nsay "hi\n"@\nRemove-Item -Recurse -Force src' }, 'deny:delete-recursive'],
   ['PowerShell', { command: "$t = @'\nit's fine\n  '@\ngit push --force" }, 'deny:git-force-push'],
@@ -2634,7 +2667,7 @@ test('the #66 tests catch broken copies (0.2.15)', () => {
     ['guard.js', 'a split that cannot be read let through', 'if (again) segs = segs.concat(again);\n      else unreadable = true;', 'if (again) segs = segs.concat(again);'],
     ['lib.js', 'bodies not read', 'segs.push(...segments(b));', ''],
     ['lib.js', 'bodies left in the line', 'out += cmd.slice(copied, bodyStart);\n            copied = next < 0 ? cmd.length : next + 1;', ''],
-    ['lib.js', 'substitutions not split', 'const h = heredocSplit(inner, level + 1);', 'const h = null;'],
+    ['lib.js', 'substitutions not split', 'const h = heredocSplit(inner, level + 1, more(e + 1));', 'const h = null;'],
     ['lib.js', 'PowerShell not split', "} else if (tool === 'PowerShell' && /@['\"]/.test(cmd)) {", '} else if (false) {'],
     ['lib.js', 'PowerShell end line only at the start', 'for (const lenient of [false, true]) {', 'for (const lenient of [false]) {'],
     ['lib.js', 'only the first quoted part of the word', "while (k < stop && !/[\\s;&|()<>]/.test(s[k])) {", "while (k < stop && !/[\\s;&|()<>]/.test(s[k]) && !quoted) {"],
@@ -2650,14 +2683,22 @@ test('the #66 tests catch broken copies (0.2.15)', () => {
     ['lib.js', 'no end line for a plain word with lines after let through', 'if (!plain || found || bodies.length || /\\S/.test(cmd.slice(k + 1))) throw new Error(UNREAD_WORD);', 'if (!plain || found || bodies.length) throw new Error(UNREAD_WORD);'],
     // #66 review 5 (HIGH-A)
     ['lib.js', 'no end line after a split body, blanks after, let through', 'if (!plain || found || bodies.length || /\\S/.test(cmd.slice(k + 1))) throw new Error(UNREAD_WORD);', 'if (!plain || /\\S/.test(cmd.slice(k + 1))) throw new Error(UNREAD_WORD);'],
-    ['lib.js', 'no line break after a split body let through', 'if (pending.length && (found || bodies.length)) throw new Error(UNREAD_WORD);', ''],
-    ['lib.js', 'an open quote after a split body let through', 'if (found || bodies.length) throw new Error(UNREAD_WORD);\n    return null;', 'return null;'],
+    ['lib.js', 'no line break after a split body let through', 'if (pending.length && (found || bodies.length || after)) throw new Error(UNREAD_WORD);', ''],
+    // 0.2.16 (#68): "$(" ended early by findClose
+    ['lib.js', 'an operator without its body in "$(" let through', 'if (pending.length && (found || bodies.length || after)) throw new Error(UNREAD_WORD);', 'if (pending.length && (found || bodies.length)) throw new Error(UNREAD_WORD);'],
+    ['lib.js', 'an open backquote in "$(" let through', 'if (found || bodies.length || after) throw new Error(UNREAD_WORD);\n    return null;', 'if (found || bodies.length) throw new Error(UNREAD_WORD);\n    return null;'],
+    ['lib.js', 'an open quote after a split body let through', 'if (found || bodies.length || after) throw new Error(UNREAD_WORD);\n    return null;', 'if (after) throw new Error(UNREAD_WORD);\n    return null;'],
     // #66 review 5 (HIGH-B): "<<" taking the tabs off the end line as "<<-" does
     ['lib.js', 'tabs taken off for "<<" (split)', "if ((dash ? line.replace(/^\\t+/, '') : line).replace(/\\r$/, '') === delim) {", "if (line.replace(/^\\t+/, '').replace(/\\r$/, '') === delim) {"],
     ['lib.js', 'tabs taken off for "<<" (read again)', "const bare = (h.dash ? line.replace(/^\\t+/, '') : line).replace(/\\r$/, '');", "const bare = line.replace(/^\\t+/, '').replace(/\\r$/, '');"],
     ['lib.js', 'tabs taken off for "<<" (findClose)', "const bare = (dash ? line.replace(/^\\t+/, '') : line).replace(/\\r$/, '');", "const bare = line.replace(/^\\t+/, '').replace(/\\r$/, '');"],
     ['lib.js', 'tabs taken off for "<<" (cat in "$(")', "const bare = (l) => (dash ? l.replace(/^\\t+/, '') : l).replace(/\\r$/, '');", "const bare = (l) => l.replace(/^\\t+/, '').replace(/\\r$/, '');"],
-    ['lib.js', 'unclosed "$(" let through', 'if (e < 0 && unsureWordFrom(cmd, k + 2)) throw new Error(UNREAD_WORD);', ''],
+    ['lib.js', 'unclosed "$(" let through', "if (e < 0 && cmd.includes('<<', k + 2)) throw new Error(UNREAD_WORD);", ''],
+    // 0.2.16 (#68, review 6)
+    ['lib.js', 'a here-document in backquotes let through', 'else if (more(k + 1)) throw new Error(UNREAD_WORD);', ''],
+    ['lib.js', 'a here-document in "`...`" let through', "if (tickInQuote && more(k + 1)) throw new Error(UNREAD_WORD);", ''],
+    ['lib.js', 'nothing after "$(" passed down', 'const h = heredocSplit(inner, level + 1, more(e + 1));', 'const h = heredocSplit(inner, level + 1);'],
+    ['lib.js', 'backquotes read again', "if (k >= cmd.length || cmd.slice(s, k).includes('<<')) return null; continue; }", 'if (k >= cmd.length) return null; continue; }'],
     ['lib.js', '"\\" + line break kept in the word', "} else if (c === '\\\\' && s[k + 1] === '\\n') {", "} else if (false) {"],
     ['lib.js', 'NUL kept in the word', 'if (nul >= 0) delim = delim.slice(0, nul);', ''],
     // (#66 review 4: the arithmetic exception and its mutants of review 2 and 3 are gone with arithAround)

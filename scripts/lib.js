@@ -1106,7 +1106,7 @@ function heredocBodiesOut(cmd) {
         for (k++; k < cmd.length && cmd[k] !== '"'; k++) {
           if (cmd[k] === '\\') k++;
           else if (cmd[k] === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0) return null; k = e; }
-          else if (cmd[k] === '`') { k++; while (k < cmd.length && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1; if (k >= cmd.length) return null; }
+          else if (cmd[k] === '`') { const s = k; k++; while (k < cmd.length && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1; if (k >= cmd.length || cmd.slice(s, k).includes('<<')) return null; }
         }
         if (k >= cmd.length) return null;
         continue;
@@ -1114,7 +1114,8 @@ function heredocBodiesOut(cmd) {
       if (c === '$' && cmd[k + 1] === '$') { k++; continue; }
       if (c === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0) return null; k = e; continue; }
       if (c === '$' && cmd[k + 1] === '{') { const e = paramEnd(cmd, k); if (e < 0) return null; k = e; continue; }
-      if (c === '`') { k++; while (k < cmd.length && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1; if (k >= cmd.length) return null; continue; }
+      // 0.2.16 (#68): a here-document in backquotes is not read here (its body may swallow the reading of the text): give up
+      if (c === '`') { const s = k; k++; while (k < cmd.length && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1; if (k >= cmd.length || cmd.slice(s, k).includes('<<')) return null; continue; }
       if (c === '#' && startsWord(cmd, k, 0)) { const e = cmd.indexOf('\n', k); if (e < 0) break; k = e - 1; continue; }
       // groups, subshells and process substitutions ("bash <(cat <<'EOF'") are not read here: give up
       if (c === '(' || c === ')' || c === '{' || c === '}') return null;
@@ -1191,18 +1192,6 @@ function endWordSure(raw) {
   }
   return !dq;
 }
-// true when an operator at or after s[from] has an end word that is not a plain one read the way bash does (or none
-// that heredocOp can read, when a word is there). Each word is read once (the search goes on after it).
-function unsureWordFrom(s, from) {
-  for (let k = s.indexOf('<<', from); k >= 0; k = s.indexOf('<<', k + 2)) {
-    if (s[k + 2] === '<') { k++; continue; }
-    const m = heredocOp(s, k, 4096);
-    if (!m) { if (!NO_WORD.test(s.slice(k, k + 64))) return true; continue; }
-    if (!PLAIN_OP.test(m.raw) || !endWordSure(m.raw)) return true;
-    k += m.len - 2;
-  }
-  return false;
-}
 
 // 0.2.15 (#66): the line with every here-document body taken out, and the bodies. A body may hold any character, so an
 // open quote there ("it's", say "hi) made the first reading swallow the commands after the end line ("EOF\nrm -rf src").
@@ -1212,9 +1201,17 @@ function unsureWordFrom(s, from) {
 // reading stays), each only before any body was read apart. Throws (the line is read again, then stopped) for an end
 // word that may be read differently from bash when lines follow (#66 review 2), and for any of the null cases after a body
 // was read apart (#66 review 5). An unclosed "${" outside the bodies is left in the text, so reading the text stops
-// the line.
-function heredocSplit(cmd, level = 0) {
+// the line. 0.2.16 (#68): after = true when anything (not blank) follows cmd in the line it was taken from ("$(" a level
+// up): the null cases are stopped then too, as for a body without its end line with lines after.
+const NONBLANK = /\S/g;
+function heredocSplit(cmd, level = 0, after = false) {
   if (!cmd.includes('<<')) return null;
+  // true when anything (not blank) is at or after cmd[i], here or after cmd in the line
+  const more = (i) => {
+    if (after) return true;
+    NONBLANK.lastIndex = i;
+    return NONBLANK.test(cmd);
+  };
   if (level > MAX_SUBST_DEPTH) throw new Error('hadome: command substitutions nested too deep');
   let out = '';
   let copied = 0; // cmd[copied..] is not yet in out
@@ -1227,10 +1224,12 @@ function heredocSplit(cmd, level = 0) {
     const e = findClose(cmd, k + 2, level + 1);
     // #66 review 2: findClose reads a here-document in "$(" with heredocOp too, so an end word read differently from bash
     // can leave the "$(" unclosed here while bash closes it ("echo $(cat <<E$[a b] ... )" + line break + "rm -rf src")
-    if (e < 0 && unsureWordFrom(cmd, k + 2)) throw new Error(UNREAD_WORD);
+    // 0.2.16 (#68): any "<<" after the "$(" (not only a word read differently): findClose also gives up on a "<<" of
+    // "$[ 1 <<2 ]" taken as a here-document without its end line, and on one in backquotes (": $(: `cat <<EOF" "it's" "`)")
+    if (e < 0 && cmd.includes('<<', k + 2)) throw new Error(UNREAD_WORD);
     if (e < 0) return -1;
     const inner = cmd.slice(k + 2, e);
-    const h = heredocSplit(inner, level + 1);
+    const h = heredocSplit(inner, level + 1, more(e + 1));
     if (!h) return e;
     found = true;
     out += cmd.slice(copied, k + 2) + h.text;
@@ -1240,16 +1239,29 @@ function heredocSplit(cmd, level = 0) {
     else bodies.push(...h.bodies);
     return e;
   };
-  const backtick = (k) => {
+  // `...` at cmd[k]: the index of its closing "`", or -1. 0.2.16 (#68): a body in backquotes is not read apart here (bash
+  // reads the inside again with its own backslash rules, so "$(" is not followed for it). A "<<" in backquotes with anything
+  // after them (here or after the "$(" a level up) is stopped: the first reading may be swallowed by
+  // an open quote in that body (": `cat <<EOF" "it's" "EOF" "`" "rm -rf src"). Nothing after: the first reading stays.
+  // In double quotes, "after" is counted from the closing '"' (tickInQuote, checked there).
+  let tickInQuote = false;
+  const backtick = (k, inQuote) => {
+    const start = k;
     k++;
     while (k < cmd.length && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1;
-    return k < cmd.length ? k : -1;
+    if (k >= cmd.length) return -1;
+    if (cmd.slice(start + 1, k).includes('<<')) {
+      if (inQuote) tickInQuote = true;
+      else if (more(k + 1)) throw new Error(UNREAD_WORD);
+    }
+    return k;
   };
   // #66 review 5: what cannot be read (an open quote, "$(" or "`", "<<" with no word) after a body was read apart is
   // stopped: bash runs the lines before it, and the first reading may have been swallowed by an open quote in that body
   // ("cat <<EOF" "it's" "EOF" "rm -rf src" "'"). Before any body, the first reading stays.
+  // 0.2.16 (#68): in "$(" with anything after it too: findClose may have ended the "$(" where bash does not (backquotes)
   const giveUp = () => {
-    if (found || bodies.length) throw new Error(UNREAD_WORD);
+    if (found || bodies.length || after) throw new Error(UNREAD_WORD);
     return null;
   };
   for (let k = 0; k < cmd.length; k++) {
@@ -1261,9 +1273,11 @@ function heredocSplit(cmd, level = 0) {
       for (k++; k < cmd.length && cmd[k] !== '"'; k++) {
         if (cmd[k] === '\\') k++;
         else if (cmd[k] === '$' && cmd[k + 1] === '(') { const e = sub(k, true); if (e < 0) return giveUp(); k = e; }
-        else if (cmd[k] === '`') { const e = backtick(k); if (e < 0) return giveUp(); k = e; }
+        else if (cmd[k] === '`') { const e = backtick(k, true); if (e < 0) return giveUp(); k = e; }
       }
       if (k >= cmd.length) return giveUp();
+      if (tickInQuote && more(k + 1)) throw new Error(UNREAD_WORD);
+      tickInQuote = false;
       continue;
     }
     if (c === '$' && cmd[k + 1] === '$') { k++; continue; }
@@ -1326,7 +1340,9 @@ function heredocSplit(cmd, level = 0) {
   }
   // #66 review 5: an operator with no line break after it, after a body read apart ("... EOF\nrm -rf src; cat <<X"):
   // stopped, as above (bash runs the line; the first reading may have been swallowed by an open quote in that body)
-  if (pending.length && (found || bodies.length)) throw new Error(UNREAD_WORD);
+  // 0.2.16 (#68): in "$(" with anything after it, an operator without its body there may mean findClose ended the "$("
+  // where bash does not ("$(true; (( ( $(case a in a) ;; esac) <<EOF )) )" + body lines + ")"): stopped too
+  if (pending.length && (found || bodies.length || after)) throw new Error(UNREAD_WORD);
   if (!found || pending.length) return null;
   out += cmd.slice(copied);
   return { text: out, bodies };
