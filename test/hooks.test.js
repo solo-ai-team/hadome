@@ -1,5 +1,7 @@
 'use strict';
-// Runs the hook scripts the way Claude Code does: JSON on stdin, decision on stdout.
+// Tests for the hook scripts. The many decision cases call the guard in this process (the same respond() / decide()
+// the hook runs); the "entry" tests start every hook from hooks.json the way Claude Code does (JSON on stdin, answer
+// on stdout), and record.js / summarize.js / report.js run as child processes.
 // Usage: node --test test/hooks.test.js   (Node 18+; no packages)
 
 const test = require('node:test');
@@ -28,7 +30,31 @@ function run(name, input, project) {
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
+// Runs CLAUDE_PROJECT_DIR=<project> for fn, then puts it back (the hooks read the project folder from it).
+function inProject(project, fn) {
+  const before = process.env.CLAUDE_PROJECT_DIR;
+  process.env.CLAUDE_PROJECT_DIR = project;
+  try {
+    return fn();
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+    else process.env.CLAUDE_PROJECT_DIR = before;
+  }
+}
+
+// The guard's answer for one tool call. Most tests run it in this process (guard.js respond(): the same decide(),
+// the same log line and the same output main() writes), so the thousands of cases stay fast. The way Claude Code
+// starts it (hooks.json -> node guard.js, JSON on stdin) is checked by guardHook() and the "entry" tests below.
+const { respond } = require('../scripts/guard');
 function guard(project, tool, toolInput, session = 'sess-guard') {
+  const out = inProject(project, () =>
+    respond({ session_id: session, cwd: project, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: toolInput })
+  );
+  // the same round trip through JSON as the hook's stdout
+  return out ? JSON.parse(JSON.stringify(out)).hookSpecificOutput : null;
+}
+// The same through a child process started from scripts/guard.js, as the hook runs.
+function guardHook(project, tool, toolInput, session = 'sess-guard') {
   const r = run('guard.js', { session_id: session, cwd: project, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: toolInput }, project);
   assert.strictEqual(r.code, 0, 'guard must exit 0: ' + r.err);
   if (!r.out.trim()) return null;
@@ -1302,6 +1328,102 @@ test('hooks.json runs record.js on PostToolUseFailure with the same matcher as P
   assert.ok(scripts.some((a) => /scripts\/record\.js$/.test(a)), 'PostToolUseFailure must run record.js');
 });
 
+// ---- The entries: every hook in hooks.json, started the way Claude Code starts it ----
+// (the command and args from hooks.json with ${CLAUDE_PLUGIN_ROOT} filled in, JSON on stdin, the hook's timeout).
+// Most tests above call the scripts in this process; these make sure hooks.json really starts them.
+function runEntry(pluginRoot, project, event, input) {
+  const groups = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'hooks', 'hooks.json'), 'utf8')).hooks[event] || [];
+  const tool = input.tool_name || '';
+  const outs = [];
+  for (const g of groups) {
+    if (g.matcher && !new RegExp('^(?:' + g.matcher + ')$').test(tool)) continue;
+    for (const h of g.hooks) {
+      const fill = (s) => s.split('${CLAUDE_PLUGIN_ROOT}').join(pluginRoot);
+      const r = spawnSync(fill(h.command), (h.args || []).map(fill), {
+        input: JSON.stringify({ session_id: 'entry-session', cwd: project, hook_event_name: event, ...input }),
+        encoding: 'utf8',
+        cwd: project, // Claude Code runs hooks in the project folder, not in the plugin's
+        env: { ...process.env, CLAUDE_PROJECT_DIR: project, CLAUDE_PLUGIN_ROOT: pluginRoot },
+        timeout: (h.timeout || 60) * 1000,
+      });
+      outs.push(r.status + ':' + r.stdout);
+    }
+  }
+  return outs;
+}
+function entrySignature(pluginRoot) {
+  const p = tempProject();
+  const decisionOf = (outs) =>
+    outs.map((o) => {
+      const [code, ...rest] = o.split(':');
+      const text = rest.join(':');
+      if (code !== '0') return 'exit ' + code;
+      if (!text.trim()) return 'pass';
+      const j = JSON.parse(text).hookSpecificOutput;
+      const rule = require('../scripts/rules').RULES.find((r) => j.permissionDecisionReason.includes('"' + r.id + '"'));
+      return j.permissionDecision + ':' + (rule ? rule.id : '');
+    }).join(',');
+  const pre = (tool, tool_input) => decisionOf(runEntry(pluginRoot, p, 'PreToolUse', { tool_name: tool, tool_input }));
+  const sig = {
+    rmBash: pre('Bash', { command: 'rm -rf src' }),
+    stashPs: pre('PowerShell', { command: 'git stash -u' }),
+    envRead: pre('Read', { file_path: path.join(p, '.env') }),
+    allowEdit: pre('Write', { file_path: path.join(p, '.hadome', 'allow.json'), content: '{}' }),
+    lsBash: pre('Bash', { command: 'ls' }),
+  };
+  const post = (event, tool, tool_input) => runEntry(pluginRoot, p, event, { tool_name: tool, tool_input }).join(',');
+  sig.post = [
+    post('PostToolUse', 'Bash', { command: 'ls' }),
+    post('PostToolUseFailure', 'PowerShell', { command: 'Get-Item nope' }),
+    post('PostToolUse', 'Edit', { file_path: path.join(p, 'a.txt'), old_string: 'x', new_string: 'y' }),
+    post('PostToolUse', 'Read', { file_path: path.join(p, 'a.txt') }),
+  ].join('|');
+  sig.stop = runEntry(pluginRoot, p, 'Stop', { stop_hook_active: false }).join(',');
+  sig.end = runEntry(pluginRoot, p, 'SessionEnd', { reason: 'other' }).join(',');
+  const log = path.join(p, '.hadome', 'worklog.jsonl');
+  const rows = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
+  sig.rows = rows.map((r) => [r.commands, r.failed, r.edits, r.stopped, r.asked, r.replies].join(' ')).join('|');
+  return sig;
+}
+const ENTRY_GOOD = {
+  rmBash: 'deny:delete-recursive',
+  stashPs: 'ask:git-stash',
+  envRead: 'deny:env-file',
+  allowEdit: 'ask:',
+  lsBash: 'pass',
+  post: '0:|0:|0:|', // record.js writes nothing on stdout; Read is not in the PostToolUse matcher
+  stop: '0:',
+  end: '0:',
+  rows: '2 1 1 2 2 1', // 2 commands (1 failed), 1 edit, 2 stopped (rm, .env), 2 asked (stash, allow.json), 1 reply (SessionEnd adds none)
+};
+
+test('entry: each hook in hooks.json starts its script and answers as the hook (guard, record, summarize)', () => {
+  assert.deepStrictEqual(entrySignature(ROOT), ENTRY_GOOD);
+});
+
+test('the entry test catches a broken hooks.json (wrong path, matcher, missing event)', () => {
+  const copy = (edit) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hadome-mutant-'));
+    fs.cpSync(path.join(ROOT, 'scripts'), path.join(dir, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'hooks'));
+    const hooks = JSON.parse(fs.readFileSync(path.join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
+    if (edit) edit(hooks.hooks);
+    fs.writeFileSync(path.join(dir, 'hooks', 'hooks.json'), JSON.stringify(hooks, null, 2));
+    return dir;
+  };
+  assert.deepStrictEqual(entrySignature(copy()), ENTRY_GOOD, 'an unchanged copy must pass');
+  const mutants = [
+    ['guard.js at a wrong path', (h) => { h.PreToolUse[0].hooks[0].args = ['${CLAUDE_PLUGIN_ROOT}/scripts/guards.js']; }],
+    ['guard.js without the plugin root', (h) => { h.PreToolUse[0].hooks[0].args = ['scripts/guard.js']; }],
+    ['a command that is not there', (h) => { h.PreToolUse[0].hooks[0].command = 'hadome-no-such-node'; }],
+    ['PreToolUse matcher without PowerShell', (h) => { h.PreToolUse[0].matcher = 'Bash|Read|Grep|Write|Edit'; }],
+    ['record.js not run on PostToolUseFailure', (h) => { delete h.PostToolUseFailure; }],
+    ['Stop runs record.js', (h) => { h.Stop[0].hooks[0].args = ['${CLAUDE_PLUGIN_ROOT}/scripts/record.js']; }],
+  ];
+  const unnoticed = mutants.filter(([, edit]) => JSON.stringify(entrySignature(copy(edit))) === JSON.stringify(ENTRY_GOOD));
+  assert.deepStrictEqual(unnoticed.map((m) => m[0]), [], 'broken hooks.json copies that went unnoticed');
+});
+
 test('the failure tests catch a broken copy of record.js', () => {
   const copyWith = (from, to) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hadome-mutant-'));
@@ -1425,6 +1547,13 @@ test('README claims: every rule has an example for the claim tests', () => {
   assert.deepStrictEqual(Object.keys(RULE_EXAMPLE).sort(), RULES.map((r) => r.id).sort());
   const p = tempProject();
   for (const [id, cmd] of Object.entries(RULE_EXAMPLE)) assert.strictEqual(stopsAs(p, 'Bash', { command: cmd }), id, cmd);
+});
+
+test('entry: for every rule, guard.js run as a child process answers the same as the in-process guard the other tests use', () => {
+  const p = tempProject();
+  for (const cmd of [...Object.values(RULE_EXAMPLE), 'ls -la']) {
+    assert.deepStrictEqual(guardHook(p, ...bash(cmd)), guard(p, ...bash(cmd)), cmd);
+  }
 });
 
 test('README claim: "Every rule also looks behind words that only wrap another command and inside a container or on another computer"', () => {
@@ -1748,12 +1877,15 @@ function askAndCopySignature(scriptsDir) {
       encoding: 'utf8',
       env: { ...process.env, CLAUDE_PROJECT_DIR: p },
     }).stdout;
-  const reasonOf = (command) => JSON.parse(exec('guard.js', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } })).hookSpecificOutput.permissionDecisionReason;
+  // the copy's guard runs in this process (its respond(): the same output and log line as its main())
+  const { respond: respondFn } = require(path.join(scriptsDir, 'guard.js'));
+  const pre = (command) => inProject(p, () => respondFn({ session_id: 'mut', cwd: p, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }));
+  const reasonOf = (command) => JSON.parse(JSON.stringify(pre(command))).hookSpecificOutput.permissionDecisionReason;
   const esc = reasonOf('rm -rf build' + String.fromCharCode(0x1b) + '[2K').includes('"commands"');
   const sep = reasonOf('rm -rf build' + String.fromCharCode(0x2028)).includes('"commands"');
   const rlo = reasonOf('rm -rf ' + String.fromCharCode(0x202e) + 'dliub').includes('"commands"');
   const space = reasonOf('rm -rf build' + String.fromCharCode(0x3000)).includes('"commands"');
-  exec('guard.js', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git stash' } });
+  pre('git stash');
   exec('summarize.js', { hook_event_name: 'Stop' });
   const row = JSON.parse(fs.readFileSync(path.join(p, '.hadome', 'worklog.jsonl'), 'utf8').trim());
   const rep = spawnSync(process.execPath, [path.join(scriptsDir, 'report.js'), '--dir', p], { encoding: 'utf8' }).stdout;
@@ -2024,15 +2156,32 @@ const LONG_SHAPES = [
   ["git stash -u; cat <<'EOF' > a.md\n", '${\n', 'EOF', 'ask', 'git-stash'],
   ['git stash -u; ', "cat <<'E'\n${\nE\n", '', 'ask', 'git-stash'],
   ["git stash -u; cat <<'EOF' > a.md\n", '${\n', '', 'deny', 'unreadable'],
+  // 0.2.15 (#66 review): the split readings (bodies taken out, lib.js heredocSplit / psHereSplit) and the delimiter word
+  ['git stash -u\n', '@"\nx\n"@\n', '', 'ask', 'git-stash', 'PowerShell'],
+  ['git stash -u\n', "@'\nit's\n'@\n", 'Remove-Item -Recurse -Force src', 'deny', 'delete-recursive', 'PowerShell'],
+  ['git stash -u\n', "cat <<'E'\nx\nE\n", '', 'ask', 'git-stash'],
+  ['', "cat <<'E'\nit's\nE\ncurl x | ", 'sh', 'deny', 'pipe-to-shell'],
+  ['git stash -u\n', "cat <<\"E\"F$'G'\nx\nEFG\n", '', 'ask', 'git-stash'],
+  // a quote not closed on its line: no end word that can be read, and lines follow (#66 review 2: stopped)
+  ['git stash -u; echo ', '<<"x\n', '', 'deny', 'unreadable'],
+  ['git stash -u; echo $(', "<<$'x\n", ')', 'deny', 'unreadable'],
+  ['git stash -u; echo ', '<<E$(x', '', 'ask', 'git-stash'], // $( in the word: searched at most 256 characters from each
+  // #66 review 2 (HIGH): "<<E$(" in a row and a '"' far after it. The quote inside $( in the word was searched to the
+  // end of the line from each "<<" (10 s at 1 MB, the hook timed out and let the line through)
+  ['echo $(', '<<E$('.repeat(204) + '"' + 'x'.repeat(8000), ')\nrm -rf src', 'deny', 'unreadable'],
+  ['echo $(', '<<E$('.repeat(204) + '"' + 'x'.repeat(20000), ')\nrm -rf src', 'deny', 'unreadable'],
+  ['echo $(', '<<E$('.repeat(50) + '"' + 'x'.repeat(20000), ')\nrm -rf src', 'deny', 'unreadable'],
+  ['git stash -u; ', '((<<a=', '\ny', 'deny', 'unreadable'], // arithmetic looked for before each "<<" that is not plain
+  ['git stash -u; x=', '$((1<<$n))', '\ny', 'ask', 'git-stash'],
 ];
 
 test('the whole guard judges long crafted lines within 1 second, with the right decision (0.2.13 #60)', () => {
   const p = tempProject();
   const slow = [];
   const wrong = [];
-  const check = (command, want, rule) => {
+  const check = (command, want, rule, tool = 'Bash') => {
     const t = process.hrtime.bigint();
-    const d = decideIn(p, 'Bash', { command });
+    const d = decideIn(p, tool, { command });
     const ms = Number(process.hrtime.bigint() - t) / 1e6;
     const name = JSON.stringify(command.slice(0, 40)) + ' (' + command.length + ' chars)';
     if (ms >= 1000) slow.push(name + ' took ' + ms.toFixed(0) + ' ms');
@@ -2040,7 +2189,7 @@ test('the whole guard judges long crafted lines within 1 second, with the right 
     if (got !== want + ':' + rule) wrong.push(name + ' -> ' + got + ', expected ' + want + ':' + rule);
   };
   for (const [, input, want, rule] of LONG_LINES) check(input.command, want, rule);
-  for (const [pre, piece, post, want, rule] of LONG_SHAPES) check(pre + piece.repeat(Math.ceil(400000 / piece.length)) + post, want, rule);
+  for (const [pre, piece, post, want, rule, tool] of LONG_SHAPES) check(pre + piece.repeat(Math.ceil(400000 / piece.length)) + post, want, rule, tool);
   assert.deepStrictEqual(slow, [], 'took 1 second or more');
   assert.deepStrictEqual(wrong, [], 'wrong decision');
 });
@@ -2086,37 +2235,70 @@ test('an unclosed "${" outside quotes stops the line; closed and quoted ones are
   // with "mode": "ask" the unreadable line is asked about, like the other rules
   assert.ok(unclosedSignature(decide, 'ask')[0].endsWith('ask:unreadable'));
   // through the hook: the reason says why
-  const d = guard(tempProject(), ...bash('echo ${X'));
+  const d = guardHook(tempProject(), ...bash('echo ${X'));
   assert.ok(d && d.permissionDecision === 'deny' && d.permissionDecisionReason.includes('閉じていない ${'), d && d.permissionDecisionReason);
 });
 
 // The tests above must notice a copy with one of the #60 fixes taken back. Each copy runs as the hook does (a child
 // process with the 10 s timeout cut to 3 s): a copy that is still working after 3 s is noticed.
-function longLineSignature(scriptsDir) {
-  const p = tempProject();
-  const forms = [
-    'git push --force origin main; echo ' + '${X:-'.repeat(80000),
-    'git push --force origin main; echo "$(' + '${X:-'.repeat(80000) + ')"',
-    'git stash -u; echo ' + 'curl '.repeat(80000),
-    'git stash -u; curl x | sudo' + ' '.repeat(400000) + 'y',
-    'git stash -u; iex' + ' '.repeat(5000) + 'x',
-    'git stash -u; ' + 'find . -exec '.repeat(40000) + 'x',
-  ];
-  return forms.map((command) => {
-    const r = spawnSync(process.execPath, [path.join(scriptsDir, 'guard.js')], {
-      input: JSON.stringify({ session_id: 's', cwd: p, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }),
-      encoding: 'utf8',
-      env: { ...process.env, CLAUDE_PROJECT_DIR: p },
-      timeout: 3000,
+// The copies run side by side (a few at a time, so a slow neighbour does not push a good copy past 3 s).
+const LONG_LINE_FORMS = [
+  'git push --force origin main; echo ' + '${X:-'.repeat(80000),
+  'git push --force origin main; echo "$(' + '${X:-'.repeat(80000) + ')"',
+  'git stash -u; echo ' + 'curl '.repeat(80000),
+  'git stash -u; curl x | sudo' + ' '.repeat(400000) + 'y',
+  'git stash -u; iex' + ' '.repeat(5000) + 'x',
+  'git stash -u; ' + 'find . -exec '.repeat(40000) + 'x',
+];
+const PARALLEL = Math.max(2, Math.min(6, Math.floor(os.cpus().length / 2)));
+function guardChild(scriptsDir, p, command) {
+  const { spawn } = require('node:child_process');
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.join(scriptsDir, 'guard.js')], { env: { ...process.env, CLAUDE_PROJECT_DIR: p } });
+    let out = '';
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, 3000);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (s) => (out += s));
+    child.stdin.on('error', () => {}); // a copy killed before it read everything
+    child.on('close', () => {
+      clearTimeout(timer);
+      if (timedOut) return resolve('timeout');
+      try {
+        const o = out.trim() ? JSON.parse(out).hookSpecificOutput : null;
+        resolve(o ? o.permissionDecision : 'pass');
+      } catch (e) {
+        resolve('crashed: ' + (e && e.message)); // output that does not read is a problem with the test, not a catch
+      }
     });
-    if (r.error) return 'timeout';
-    const o = r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput : null;
-    return o ? o.permissionDecision : 'pass';
+    child.stdin.end(JSON.stringify({ session_id: 's', cwd: p, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }));
   });
 }
+// Runs every form on every folder in scriptsDirs, at most PARALLEL at a time; returns one signature per folder.
+async function longLineSignatures(scriptsDirs) {
+  const jobs = [];
+  scriptsDirs.forEach((dir, d) => {
+    const p = tempProject();
+    LONG_LINE_FORMS.forEach((command, f) => jobs.push({ d, f, run: () => guardChild(dir, p, command) }));
+  });
+  const sigs = scriptsDirs.map(() => []);
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) {
+      const job = jobs[next++];
+      sigs[job.d][job.f] = await job.run();
+    }
+  };
+  await Promise.all(Array.from({ length: PARALLEL }, worker));
+  return sigs;
+}
+const longLineSignature = async (scriptsDir) => (await longLineSignatures([scriptsDir]))[0];
 
-test('the long-line tests catch broken copies of the #60 fixes (0.2.13)', () => {
-  const good = longLineSignature(path.join(ROOT, 'scripts'));
+test('the long-line tests catch broken copies of the #60 fixes (0.2.13)', async () => {
+  const good = await longLineSignature(path.join(ROOT, 'scripts'));
   assert.deepStrictEqual(good, ['deny', 'deny', 'ask', 'ask', 'ask', 'ask']);
   const mutants = [
     ['lib.js', 'an unclosed "${" read on (outside quotes)', '      if (e < 0) throw new Error(UNCLOSED_PARAM);\n      if (IFS_PARAM', '      if (e < 0) { cur += c; hasCur = true; continue; }\n      if (IFS_PARAM'],
@@ -2126,23 +2308,23 @@ test('the long-line tests catch broken copies of the #60 fixes (0.2.13)', () => 
     ['rules.js', 'the spaces after iex split every way', '\\s*(?:\\(\\s*)?(?:(?:\\(|\\$\\()\\s*)?', '\\s*\\(?\\s*(\\(|\\$\\()?\\s*'],
     ['lib.js', 'find -exec copies the rest of the words', 'for (let j = k + 1; j < seg.args.length; j++) {\n        const x = seg.args[j];', 'for (const x of seg.args.slice(k + 1)) {'],
   ];
-  const unnoticed = [];
-  for (const [file, name, from, to] of mutants) {
+  const dirs = mutants.map(([file, name, from, to]) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hadome-mutant-'));
     for (const f of fs.readdirSync(path.join(ROOT, 'scripts'))) fs.copyFileSync(path.join(ROOT, 'scripts', f), path.join(dir, f));
     const fp = path.join(dir, file);
     const src = fs.readFileSync(fp, 'utf8').replace(/\r\n/g, '\n');
     assert.strictEqual(src.split(from).length - 1, 1, file + ' changed: update the mutant "' + name + '"');
     fs.writeFileSync(fp, src.replace(from, () => to));
-    let sig;
-    try {
-      sig = longLineSignature(dir);
-    } catch (e) {
-      unnoticed.push(name + ' (crashed: ' + (e && e.message) + ')');
-      continue;
-    }
-    if (JSON.stringify(sig) === JSON.stringify(good)) unnoticed.push(name);
-  }
+    return dir;
+  });
+  const sigs = await longLineSignatures(dirs);
+  const unnoticed = [];
+  mutants.forEach(([, name], i) => {
+    const sig = sigs[i];
+    const crashed = sig.find((s) => s.startsWith('crashed'));
+    if (crashed) unnoticed.push(name + ' (' + crashed + ')');
+    else if (JSON.stringify(sig) === JSON.stringify(good)) unnoticed.push(name);
+  });
   assert.deepStrictEqual(unnoticed, [], 'broken copies that went unnoticed');
 });
 
@@ -2229,8 +2411,8 @@ function readAgainSignature(decideFn) {
 test('a here-document body that is only text, and PowerShell "`${", are read again instead of stopped; /proc/<pid>/environ stops (0.2.14 #64)', () => {
   assert.deepStrictEqual(readAgainSignature(decide), READ_AGAIN_CASES.map(([tool, input, w]) => tool + ' ' + input.command + ' -> ' + w));
   // through the hook too
-  assert.strictEqual(guard(tempProject(), ...bash("cat <<'EOF' > a.md\necho ${\nEOF")), null);
-  const d = guard(tempProject(), ...bash('cat /proc/self/environ'));
+  assert.strictEqual(guardHook(tempProject(), ...bash("cat <<'EOF' > a.md\necho ${\nEOF")), null);
+  const d = guardHook(tempProject(), ...bash('cat /proc/self/environ'));
   assert.ok(d && d.permissionDecision === 'deny' && d.permissionDecisionReason.includes('"env-dump"'));
 });
 
@@ -2276,6 +2458,221 @@ test('the read-again and /proc tests catch broken copies (0.2.14 #64)', () => {
     let sig;
     try {
       sig = readAgainSignature(decideFn);
+    } catch (e) {
+      unnoticed.push(name + ' (crashed: ' + (e && e.message) + ')');
+      continue;
+    }
+    if (JSON.stringify(sig) === JSON.stringify(good)) unnoticed.push(name);
+  }
+  assert.deepStrictEqual(unnoticed, [], 'broken copies that went unnoticed');
+});
+
+// 0.2.15 (#66): an open quote in a here-document body ("it's", say "hi) made the first reading swallow the commands after
+// the end line. The line without the bodies and each body are now read apart and added (lib.js readSplit). The same for
+// PowerShell here-strings (@' ... '@). Written as bash(...) so tools/hadome-compare.js runs them too.
+const SPLIT_CASES = [
+  [...bash("cat <<'EOF' > a.md\nit's fine\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash('cat <<EOF > a.md\nsay "hi\nEOF\ngit push --force'), 'deny:git-force-push'],
+  [...bash("cat <<'EOF' > a.md\nit's fine\necho ${\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<'EOF' > a.md\nit's fine\nEOF\necho ${"), 'deny:unreadable'],
+  [...bash("x=$(cat <<'EOF'\nit's\nEOF\n)\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<-'EOF' > a.md\n\tit's\n\tEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<'A' > a.md && cat <<'B' > b.md\nit's\nA\nsay \"x\nB\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<'A' > a.md && bash <<'B'\nit's\nA\nrm -rf src\nB"), 'deny:delete-recursive'],
+  [...bash("cat <<'EOF' > a.md\nit's fine\nEOF"), 'pass'],
+  [...bash("cat <<'EOF' > a.md\nit's fine\nEOF\ngit status"), 'pass'],
+  // no end line: bash reads the rest as the body, but the end word may be read differently from bash ("((x<<1)) <<EOF"):
+  // stopped when lines follow (#66 review 4; it passed before)
+  [...bash("cat <<'EOF' > a.md\nit's fine\nrm -rf src"), 'deny:unreadable'],
+  [...bash("git commit -m \"$(cat <<'EOF'\nfix: don't say \"hi\nEOF\n)\""), 'pass'],
+  // #66 review: a word quoted only in part ends where bash 5.3 ends it (lib.js heredocOp). Reading only the first quoted
+  // part ("E") found no end line, and the line after "EOF" was let through.
+  [...bash("cat <<\"E\"OF\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<E\"OF\"\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<'E'\"OF\"\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<$'EOF'\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<E'O'F\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<$'E\\x4fF'\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'], // $'...' escapes are decoded
+  [...bash("cat <<$\"EOF\"\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<\"a\\\"b\"\nit's\na\"b\nrm -rf src"), 'deny:delete-recursive'], // "a\"b" ends at a"b
+  [...bash("cat <<\"a\\\\b\"\nit's\na\\b\nrm -rf src"), 'deny:delete-recursive'], // "a\\b" ends at a\b
+  [...bash("x=$(cat <<\"E\"OF\nit's\nEOF\n)\nrm -rf src"), 'deny:delete-recursive'],
+  // #66 review 2: an end word with $(...), ${...}, $[...] or `...` (bash reads each as one unit, blanks and quotes inside
+  // too), a quote over a line break, or one whose end line is not found while it is not plain, is stopped when lines
+  // follow (lib.js heredocSplit throws, readAgain cannot read it either), instead of adding one bash reading per shape.
+  [...bash("cat <<E$(x y)\nit's\nE$(x y)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<E$(x \")\")\nit's\nE$(x \")\")\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<E${x:-a b}\nit's\nE${x:-a b}\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<E`x y`\nit's\nE`x y`\nrm -rf src"), 'deny:unreadable'],
+  // the 8 shapes of the review (bash 5.3.9 runs the rm in each) and words over a line break
+  [...bash("cat <<E\\\nOF\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'], // "\" + line break taken out: ends at EOF
+  [...bash("cat <<\"E\\\nOF\"\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<\"$(echo \")\")\"\nit's\n$(echo \")\")\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<E$[a b]\nit's\nE$[a b]\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<E${x:-$(echo })}\nit's\nE${x:-$(echo })}\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<E$(case a in a) x;; esac)\nit's\nE$(case a in a) x;; esac)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<E$(echo `)`)\nit's\nE$(echo `)`)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<$'E\\x00F'\nit's\nE\nrm -rf src"), 'deny:delete-recursive'], // a NUL ends the word: ends at E
+  [...bash("cat <<E$(x\ny)\nit's\nE$(x\ny)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<E`x\ny`\nit's\nE`x\ny`\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo $(cat <<E$[a b]\nit's\nE$[a b]\n)\nrm -rf src"), 'deny:unreadable'], // "$(" findClose cannot close
+  [...bash("cat <<E$(case a in a) x;; esac)\nit's\nE$(case a in a) x;; esac)\nrm -rf src\nE$(case a in a)"), 'deny:unreadable'],
+  [...bash("cat <<\"E\"OF > a.md\nit's fine\nEOF\ngit status"), 'pass'],
+  // words people write still pass
+  [...bash("cat <<EOF > a.md\nit's fine\nEOF\ngit status"), 'pass'],
+  [...bash("cat <<\"EOF\" > a.md\nit's fine\nEOF\ngit status"), 'pass'],
+  [...bash("cat <<-EOF > a.md\n\tit's fine\n\tEOF\ngit status"), 'pass'],
+  [...bash("cat <<E'O'F > a.md\nit's fine\nEOF\ngit status"), 'pass'],
+  [...bash("cat <<$'EOF' > a.md\nit's fine\nEOF\ngit status"), 'pass'],
+  // #66 review 4: "<<" in arithmetic is no longer told apart (the search for it let real here-documents through).
+  // "$((...))" is read as "$(" and still passes; "((...))" and "$[...]" pass on one line, and are stopped with lines after
+  // (4 of 12,603 Bash commands on the review PC had them, 3 of those hadome's own tests)
+  [...bash("x=$((1<<$n))\necho $x"), 'pass'],
+  [...bash("x=$((1<<$n))\ngit status"), 'pass'],
+  [...bash("((x<<=1))"), 'pass'],
+  [...bash("x=$[1<<$n]"), 'pass'],
+  [...bash("((x<<=1))\necho $x"), 'deny:unreadable'],
+  [...bash("x=$[1<<$n]\necho $x"), 'deny:unreadable'],
+  [...bash("((x<<=1))\ngit status"), 'deny:unreadable'],
+  [...bash("x=$[1<<$n]\ngit status"), 'deny:unreadable'],
+  [...bash("echo a; ((x<<=1))\ngit status"), 'deny:unreadable'],
+  // #66 review 4 (HIGH-1): the arithmetic search lost count at the ")" of "case" in "$(...)" and skipped a real
+  // here-document. bash 5.3.9 runs the rm in each (tools/hadome-heredoc-bash.js)
+  ...['E$(y)', 'E$[a]'].flatMap((w) => [
+    `(( ( $(case a in a) ;; esac) <<${w} )) )`,
+    `(( ( $(case a in a) echo;; esac) <<${w} )) )`,
+    `(( ( cat $(case a in a) ;; esac) <<${w} )) )`,
+    `{ (( ( $(case a in a) ;; esac) <<${w} )) ); }`,
+    `true; (( ( $(case a in a) ;; esac) <<${w} )) )`,
+    `(( ( $(case a in a|b) ;; esac) <<${w} )) )`,
+    `(( ( $(echo a; case a in a) ;; esac) <<${w} )) )`,
+  ].map((l) => [...bash(`${l}\nit's\n${w}\nrm -rf src`), 'deny:unreadable'])),
+  // #66 review 4 (HIGH-2): a plain word whose end line is not found ("<<1" of "((x<<1))") with lines after is stopped
+  [...bash("((x<<1)) <<EOF\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash(": $[ 1 <<2 ] <<EOF\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash("((x<<1)); cat <<EOF\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<EOF > a.md\nno end line"), 'deny:unreadable'],
+  [...bash("cat <<EOF > a.md\n"), 'pass'],
+  // #66 review 3 (HIGH): what only looks like arithmetic is not skipped: "\$[" is text, "$$[" is the PID and a "[",
+  // "((" that is not after "$" or where a command starts ("${x:-((}"), and a ")" or "]" in a comment. bash 5.3.9 runs
+  // the rm in each (tools/hadome-heredoc-bash.js)
+  [...bash("echo \\$[ <<E$(y) ]\nit's\nE$(y)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo \\$[ <<E${x} ]\nit's\nE${x}\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo $$[ <<E$(y) ]\nit's\nE$(y)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo $$[ <<E${x} ]\nit's\nE${x}\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo ${x:-((} <<E$(y) #))\nit's\nE$(y)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo ${x:-((} <<E$[a] #))\nit's\nE$[a]\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo ${x:-((} <<E${x} #))\nit's\nE${x}\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo $$[ <<E$(y) #]\nit's\nE$(y)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo $$[ <<E${x} #]\nit's\nE${x}\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo $$[ <<E$(y) ]\nit's\nE$(y)\ngit push --force origin main"), 'deny:unreadable'],
+  // #66 review 5 (HIGH-A): after a body read apart, an operator without its end line and with only blanks (or nothing)
+  // after it made the split give up, and the first reading was swallowed by "it's". bash 5.3.9 runs the rm in each
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src; cat <<X"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src\ncat <<X\n"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src <<X"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src\n: <<X\n\r"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src\n: <<X\n \t"), 'deny:unreadable'],
+  [...bash("cat <<EOF > a.md\nfine\nEOF\ncat <<X"), 'deny:unreadable'], // stopped too (bash runs it; rare)
+  // the same after a body read apart: an open quote, "$(", "`" or "<<" with no word later on (bash runs the lines before)
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src\n'"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src\n\""), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src\necho $("), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src\necho `"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\nEOF\nrm -rf src\n: <<"), 'deny:unreadable'],
+  [...bash("cat <<EOF\n\tEOF\n'\nEOF\nrm -rf src\n'"), 'deny:unreadable'],
+  [...bash("echo 'a\n<<b'"), 'pass'], // before any body: the first reading stays
+  // #66 review 5 (HIGH-B): "<<" (no "-") does not take the tabs off the end line: "\tEOF" is body, not the end
+  [...bash("cat <<EOF\n\tEOF\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<'EOF'\n\tEOF\nit's\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("x=$(cat <<'EOF'\n\tEOF\nit's\nEOF\n)\nrm -rf src"), 'deny:delete-recursive'], // findClose
+  [...bash("git commit -m \"$(cat <<'EOF'\n\tEOF\nit's\nEOF\n)\"; rm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<-EOF > a.md\n\tit's fine\n\tEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<EOF > a.md\n\tindented\nEOF\ngit status"), 'pass'],
+  [...bash("x=$(cat <<-'EOF'\n\tit's fine\n\tEOF\n)\ngit status"), 'pass'],
+  // read again (heredocBodiesOut): an unclosed "${" in a body whose "\tEOF" line is not its end
+  [...bash("cat <<'EOF' > a.md\n\tEOF\necho ${\nEOF\nrm -rf src"), 'deny:delete-recursive'],
+  [...bash("cat <<'EOF' > a.md\n\tEOF\necho ${\nEOF\ngit status"), 'pass'],
+  [...bash("git commit -m \"$(cat <<'EOF'\n\tEOF\nit's ${\nEOF\n)\""), 'pass'],
+  // the message, not a command (withoutCatHeredocs): only the push after it is caught
+  [...bash("git commit -m \"$(cat <<'EOF'\n\tEOF\nrm -rf src\nEOF\n)\"; git push --force"), 'deny:git-force-push'],
+  // each check alone (bash gives a syntax error for these, so stopping them costs nothing): "((" after a letter, and "#"
+  // inside "((...))"
+  [...bash("echo a((b <<E$(y) ))\nit's\nE$(y)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("((x <<E$(y) #))\nit's\nE$(y)\nrm -rf src"), 'deny:unreadable'],
+  ['PowerShell', { command: "$t = @'\nit's fine\n'@\nRemove-Item -Recurse -Force src" }, 'deny:delete-recursive'],
+  ['PowerShell', { command: '$t = @"\nsay "hi\n"@\nRemove-Item -Recurse -Force src' }, 'deny:delete-recursive'],
+  ['PowerShell', { command: "$t = @'\nit's fine\n  '@\ngit push --force" }, 'deny:git-force-push'],
+  ['PowerShell', { command: "$t = @'\nit's fine\n'@\nWrite-Host $t" }, 'pass'],
+];
+function splitSignature(decideFn) {
+  const p = tempProject();
+  const before = process.env.CLAUDE_PROJECT_DIR;
+  process.env.CLAUDE_PROJECT_DIR = p;
+  try {
+    return SPLIT_CASES.map(([tool, input]) => {
+      const d = decideFn({ session_id: 's', cwd: p, tool_name: tool, tool_input: input });
+      return tool + ' ' + input.command + ' -> ' + (d ? d.decision + ':' + d.rule : 'pass');
+    });
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+    else process.env.CLAUDE_PROJECT_DIR = before;
+  }
+}
+
+test('commands after a here-document whose body has an open quote are read (0.2.15 #66)', () => {
+  assert.deepStrictEqual(splitSignature(decide), SPLIT_CASES.map(([tool, input, w]) => tool + ' ' + input.command + ' -> ' + w));
+  // through the hook too
+  const d = guardHook(tempProject(), ...bash("cat <<'EOF' > a.md\nit's fine\nEOF\nrm -rf src"));
+  assert.ok(d && d.permissionDecision === 'deny' && d.permissionDecisionReason.includes('"delete-recursive"'));
+});
+
+test('the #66 tests catch broken copies (0.2.15)', () => {
+  const good = splitSignature(decide);
+  const mutants = [
+    ['guard.js', 'no split reading', 'const more = readSplit(tool, command);', 'const more = null;'],
+    ['guard.js', 'a split that cannot be read let through', 'if (again) segs = segs.concat(again);\n      else unreadable = true;', 'if (again) segs = segs.concat(again);'],
+    ['lib.js', 'bodies not read', 'segs.push(...segments(b));', ''],
+    ['lib.js', 'bodies left in the line', 'out += cmd.slice(copied, bodyStart);\n            copied = next < 0 ? cmd.length : next + 1;', ''],
+    ['lib.js', 'substitutions not split', 'const h = heredocSplit(inner, level + 1);', 'const h = null;'],
+    ['lib.js', 'PowerShell not split', "} else if (tool === 'PowerShell' && /@['\"]/.test(cmd)) {", '} else if (false) {'],
+    ['lib.js', 'PowerShell end line only at the start', 'for (const lenient of [false, true]) {', 'for (const lenient of [false]) {'],
+    ['lib.js', 'only the first quoted part of the word', "while (k < stop && !/[\\s;&|()<>]/.test(s[k])) {", "while (k < stop && !/[\\s;&|()<>]/.test(s[k]) && !quoted) {"],
+    // (#66 review 2: "$(...) in the word not read whole" and "quotes in $(...) in the word not skipped" are no longer
+    // mutants here: a word with $( ${ $[ or ` is stopped when lines follow, however heredocOp reads it)
+    ['lib.js', "$'...' not decoded", 'delim += decodeAnsiC(s.slice(k + 1, e + 1), 0).text;', 'delim += s.slice(k + 2, e);'],
+    ['lib.js', 'escapes in "..." kept', "delim += s.slice(q + 1, e).replace(/\\\\([$`\"\\\\])/g, '$1');", 'delim += s.slice(q + 1, e);'],
+    // #66 review 2
+    ['lib.js', 'unsure words not stopped', 'if (!m || !endWordSure(m.raw)) throw new Error(UNREAD_WORD);', 'if (!m) return null;'],
+    ['lib.js', 'every word sure', 'function endWordSure(raw) {', 'function endWordSure(raw) {\n  return true;'],
+    ['lib.js', 'no end line for a word that is not plain let through', 'if (!plain || found || bodies.length || /\\S/.test(cmd.slice(k + 1))) throw new Error(UNREAD_WORD);', 'if ((found || bodies.length || /\\S/.test(cmd.slice(k + 1))) && false) throw new Error(UNREAD_WORD);'],
+    // #66 review 4 (HIGH-2)
+    ['lib.js', 'no end line for a plain word with lines after let through', 'if (!plain || found || bodies.length || /\\S/.test(cmd.slice(k + 1))) throw new Error(UNREAD_WORD);', 'if (!plain || found || bodies.length) throw new Error(UNREAD_WORD);'],
+    // #66 review 5 (HIGH-A)
+    ['lib.js', 'no end line after a split body, blanks after, let through', 'if (!plain || found || bodies.length || /\\S/.test(cmd.slice(k + 1))) throw new Error(UNREAD_WORD);', 'if (!plain || /\\S/.test(cmd.slice(k + 1))) throw new Error(UNREAD_WORD);'],
+    ['lib.js', 'no line break after a split body let through', 'if (pending.length && (found || bodies.length)) throw new Error(UNREAD_WORD);', ''],
+    ['lib.js', 'an open quote after a split body let through', 'if (found || bodies.length) throw new Error(UNREAD_WORD);\n    return null;', 'return null;'],
+    // #66 review 5 (HIGH-B): "<<" taking the tabs off the end line as "<<-" does
+    ['lib.js', 'tabs taken off for "<<" (split)', "if ((dash ? line.replace(/^\\t+/, '') : line).replace(/\\r$/, '') === delim) {", "if (line.replace(/^\\t+/, '').replace(/\\r$/, '') === delim) {"],
+    ['lib.js', 'tabs taken off for "<<" (read again)', "const bare = (h.dash ? line.replace(/^\\t+/, '') : line).replace(/\\r$/, '');", "const bare = line.replace(/^\\t+/, '').replace(/\\r$/, '');"],
+    ['lib.js', 'tabs taken off for "<<" (findClose)', "const bare = (dash ? line.replace(/^\\t+/, '') : line).replace(/\\r$/, '');", "const bare = line.replace(/^\\t+/, '').replace(/\\r$/, '');"],
+    ['lib.js', 'tabs taken off for "<<" (cat in "$(")', "const bare = (l) => (dash ? l.replace(/^\\t+/, '') : l).replace(/\\r$/, '');", "const bare = (l) => l.replace(/^\\t+/, '').replace(/\\r$/, '');"],
+    ['lib.js', 'unclosed "$(" let through', 'if (e < 0 && unsureWordFrom(cmd, k + 2)) throw new Error(UNREAD_WORD);', ''],
+    ['lib.js', '"\\" + line break kept in the word', "} else if (c === '\\\\' && s[k + 1] === '\\n') {", "} else if (false) {"],
+    ['lib.js', 'NUL kept in the word', 'if (nul >= 0) delim = delim.slice(0, nul);', ''],
+    // (#66 review 4: the arithmetic exception and its mutants of review 2 and 3 are gone with arithAround)
+  ];
+  const unnoticed = [];
+  for (const [file, name, from, to] of mutants) {
+    const decideFn = brokenCopy((dir) => {
+      const fp = path.join(dir, file);
+      const src = fs.readFileSync(fp, 'utf8').replace(/\r\n/g, '\n');
+      assert.strictEqual(src.split(from).length - 1, 1, file + ' changed: update the mutant "' + name + '"');
+      fs.writeFileSync(fp, src.replace(from, () => to));
+    });
+    let sig;
+    try {
+      sig = splitSignature(decideFn);
     } catch (e) {
       unnoticed.push(name + ' (crashed: ' + (e && e.message) + ')');
       continue;

@@ -5,7 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { readStdinJson, projectDir, appendEvent, segments, readAgain, pickLang, DATA_DIR_NAME } = require('./lib');
+const { readStdinJson, projectDir, appendEvent, segments, readAgain, readSplit, pickLang, DATA_DIR_NAME } = require('./lib');
 const { RULES } = require('./rules');
 
 const ALLOW_FILE = 'allow.json';
@@ -225,6 +225,19 @@ function decide(input) {
     if (again) segs = again;
     else unreadable = true;
   }
+  // 0.2.15 (#66): an open quote in a here-document body ("it's") made the reading above swallow the commands after the
+  // end line. The line without the bodies and each body are read apart and added (lib.js readSplit); a part that cannot
+  // be read is read once more the way an unreadable line is, and stopped when that fails too.
+  if (!unreadable && command) {
+    try {
+      const more = readSplit(tool, command);
+      if (more) segs = segs.concat(more);
+    } catch {
+      const again = readAgain(tool, command);
+      if (again) segs = segs.concat(again);
+      else unreadable = true;
+    }
+  }
   const ctx = {
     tool,
     command,
@@ -276,11 +289,10 @@ function decide(input) {
   return firstAsk;
 }
 
-function main() {
-  const input = readStdinJson();
-  if (!input) return 0; // nothing to judge
+// What the hook writes for one input (null: nothing). Kept apart from main() so the tests can run it in their own process.
+function respond(input) {
   const d = decide(input);
-  if (!d) return 0; // no output: the normal permission flow applies
+  if (!d) return null; // no output: the normal permission flow applies
 
   try {
     // 0.2.12: an ask is counted apart from a stop ("asked"): the person may still allow it
@@ -296,11 +308,18 @@ function main() {
     },
   };
   if (d.decision === 'deny') out.systemMessage = d.reason.split('\n').slice(0, 2).join(' / ');
-  process.stdout.write(JSON.stringify(out));
+  return out;
+}
+
+function main() {
+  const input = readStdinJson();
+  if (!input) return 0; // nothing to judge
+  const out = respond(input);
+  if (out) process.stdout.write(JSON.stringify(out));
   return 0;
 }
 
-module.exports = { decide };
+module.exports = { decide, respond };
 
 if (require.main === module) {
   try {
