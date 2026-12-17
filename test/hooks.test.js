@@ -2087,6 +2087,22 @@ test('every rule has an English title and reason', () => {
   }
 });
 
+test('heredoc (0.2.17 review 8): a 1MB body line of "\\" ending in another character is judged within 1 second', () => {
+  // /\\+\r?$/ went back from every start in such a line: 100KB took 13.7 s (past the 10 s hook timeout = let through)
+  const p = tempProject();
+  for (const run of ['\\'.repeat(1000000) + 'x', ('\\'.repeat(1000) + 'x').repeat(1000)]) {
+    const command = 'cat <<EOF\na\\\nb\n' + run + '\nEOF\nrm -rf ~';
+    const once = () => {
+      const t = process.hrtime.bigint();
+      return [decideIn(p, 'Bash', { command }), Number(process.hrtime.bigint() - t) / 1e6];
+    };
+    let [d, ms] = once();
+    if (ms >= 1000) ms = Math.min(ms, once()[1]); // measured once more (another job at the same time)
+    assert.ok(ms < 1000, `took ${ms.toFixed(0)} ms`);
+    assert.ok(d && d.decision === 'deny', `${d && d.decision}`);
+  }
+});
+
 test('env-dump (0.2.13 review): a 400KB crafted one-line program is judged within 1 second, and stops rather than passes', () => {
   // Before the fix these took 2.8 s / 5.0 s / 3.8 s at 300-440KB (the work grew with the square of the length),
   // and through guard.js a 660KB line went past the 10 s hook timeout, which turns every rule off.
@@ -2175,16 +2191,26 @@ const LONG_SHAPES = [
   // 0.2.16 (#68): "<<" in "$((...))" with anything after the "$(" is stopped too (as "((...))" and "$[...]")
   ['git stash -u; x=', '$((1<<$n))', '\ny', 'deny', 'unreadable'],
   ['git stash -u; x=', '`cat <<E`', '\ny', 'deny', 'unreadable'],
+  // 0.2.17 (#69, review 9): what unquoted bodies run, each read alone (bodyRuns, readRun)
+  ['git stash -u; cat <<EOF > a.md\n', "it's $(date) `date` ${x:-$(date)}\n", 'EOF', 'ask', 'git-stash'],
+  ['cat <<EOF\n', "it's\n$(cat <<X\n", '', 'deny', 'unreadable'],
+  ['git stash -u; x=`', "cat <<E\nit's $(date)\nE\n", '`', 'ask', 'git-stash'],
 ];
 
 test('the whole guard judges long crafted lines within 1 second, with the right decision (0.2.13 #60)', () => {
   const p = tempProject();
   const slow = [];
   const wrong = [];
-  const check = (command, want, rule, tool = 'Bash') => {
+  // 0.2.17 (#69): one over 1 second is measured once more and the shorter time kept (a heavy job running at the same
+  // time made a 400KB line take 1088 ms once; a line that is slow by its shape is slow both times)
+  const timed = (tool, command) => {
     const t = process.hrtime.bigint();
     const d = decideIn(p, tool, { command });
-    const ms = Number(process.hrtime.bigint() - t) / 1e6;
+    return [d, Number(process.hrtime.bigint() - t) / 1e6];
+  };
+  const check = (command, want, rule, tool = 'Bash') => {
+    let [d, ms] = timed(tool, command);
+    if (ms >= 1000) ms = Math.min(ms, timed(tool, command)[1]);
     const name = JSON.stringify(command.slice(0, 40)) + ' (' + command.length + ' chars)';
     if (ms >= 1000) slow.push(name + ' took ' + ms.toFixed(0) + ' ms');
     const got = d ? d.decision + ':' + d.rule : 'pass';
@@ -2373,11 +2399,17 @@ const READ_AGAIN_CASES = [
   [...bash("paste -sd' ' /proc/self/environ"), 'deny:env-dump'],
   [...bash("cat <<'EOF'; rm -rf src\n${\nEOF"), 'deny:unreadable'],
   [...bash("( cat <<'EOF'\n${\nrm -rf src\nEOF\n) | sh"), 'deny:unreadable'],
-  [...bash("{ cat <<'EOF'\n${\nrm -rf src\nEOF\n} | sh"), 'deny:delete-recursive'], // the "}" closes "${": read as before
+  // 0.2.17 (review 10): "${" + line break is "${ cmd; }" in bash 5.3: not read (was read as a parameter closed by the "}")
+  [...bash("{ cat <<'EOF'\n${\nrm -rf src\nEOF\n} | sh"), 'deny:unreadable'],
   [...bash("cat <<'EOF' > a.md\n${\n"), 'deny:unreadable'],
   [...bash("cat <<'EOF' > a.md\n${\nEOF\necho ${"), 'deny:unreadable'],
   [...bash("cat <<'EOF' > a.md\necho ${\nEOF\nrm -rf src"), 'deny:delete-recursive'],
-  [...bash('cat <<EOF > a.md\necho ${\n$(rm -rf src)\nEOF'), 'deny:delete-recursive'],
+  // 0.2.17 (review 10): "${" + line break in an unquoted body is "${ cmd; }" in bash 5.3: not read
+  [...bash('cat <<EOF > a.md\necho ${\n$(rm -rf src)\nEOF'), 'deny:unreadable'],
+  [...bash('cat <<EOF > a.md\necho ${x\n$(rm -rf src)\nEOF'), 'deny:delete-recursive'],
+  // 0.2.17 (#69, review 9): the split reading throws (": <<B" in "$(" without its body). Review 10: the reading again gives
+  // up on a "$(" with "<<" (it does not look into the body there), so the line is stopped
+  [...bash("echo $(: <<B); cat <<EOF\nit's\n$(rm -rf src)\nEOF"), 'deny:unreadable'],
   [...bash("node - <<'EOF'\nconsole.log(process.env, `${a`)\nEOF"), 'deny:env-dump'],
   [...bash("cat <<'EOF' > a.md\n${\nEOF\ncat /proc/self/environ"), 'deny:env-dump'],
   ['PowerShell', { command: 'Write-Host "cost `${price"' }, 'pass'],
@@ -2425,7 +2457,10 @@ test('the read-again and /proc tests catch broken copies (0.2.14 #64)', () => {
     ['lib.js', 'no second try for Bash', "if (tool === 'Bash') {\n      const h = heredocBodiesOut(cmd);", "if (false) {\n      const h = heredocBodiesOut(cmd);"],
     ['lib.js', 'a "|" after the operator read on', "if (pending.length) return null; // \"cat <<'EOF' | sh\"", "if (false) return null; // \"cat <<'EOF' | sh\""],
     ['lib.js', 'every command taken as a data command', 'if (sink) {', 'if (true) {'],
-    ['lib.js', '$(...) in an unquoted body not read', 'if (!h.quoted) extra.push(...substitutions(body));', ''],
+    // 0.2.17 (#69, review 9): the runs of every unquoted body, read strictly (was extra.push(...substitutions(body)))
+    // (review 10: no longer a mutant here. The only line that told it apart, "echo $(: <<B); cat <<EOF ...", is stopped now
+    // that the reading again gives up on a "$(" with "<<"; the split reading reads the same runs whenever the reading again
+    // is used, so this is a second line)
     ['lib.js', 'a program in the body not checked', 'if (Object.prototype.hasOwnProperty.call(HEREDOC_CODE_FLAG, sink)) segs.push(', 'if (false) segs.push('],
     // 0.2.14 review (HIGH 1, HIGH 2, MEDIUM)
     ['lib.js', 'every git taken as data', "if (name === 'git') return !assigns && gitCommitFromStdin(", "if (name === 'git') return 'git' || gitCommitFromStdin("],
@@ -2633,6 +2668,121 @@ const SPLIT_CASES = [
   [...bash("x=$(echo `cat <<EOF\nhi\nEOF\n`)"), 'pass'],
   [...bash("echo `date` <<EOF\nhi\nEOF\ngit status"), 'pass'],
   [...bash("x=$(cat <<EOF\nhi\nEOF\n); git status"), 'pass'],
+  // 0.2.17 (#69, review 7 HIGH): bash takes "\" + line break out before it reads the line ("<\" + line break + "<EOF" is a
+  // here-document; "\" + CR + line break too on Windows), and joins the lines of an unquoted body before it compares them
+  // with the end word ("EO\" + line break + "F" ends it, "x\" + line break + "EOF" does not). bash 5.3.9 runs the rm in each
+  // (tools/hadome-heredoc-bash.js)
+  [...bash("cat <\\\n<EOF\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <\\\n<-EOF\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <\\\n<'EOF'\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash(": `cat <\\\n<EOF\nit's\nEOF\n`\nrm -rf src"), 'deny:unreadable'],
+  [...bash(": $(cat <\\\n<EOF\nit's\nEOF\n)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("echo \"it\\\n\" <\\\n<EOF\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <\\\r\n<EOF\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <\\\n\\\n<EOF\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<A\nhi\nA\ncat <\\\n<EOF\nit's\nEOF\nrm -rf src\n'"), 'deny:unreadable'], // read again (heredocBodiesOut)
+  [...bash("cat <<EOF\nit's\nEO\\\nF\nrm -rf src\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\nE\\\\\nOF\nrm -rf src\nEOF"), 'deny:unreadable'], // two backslashes join too
+  [...bash("cat <<EOF\nit's\nE\\\n\\\nOF\nrm -rf src\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\na\\\\\\\nE\\\nOF\nrm -rf src\nEOF"), 'deny:unreadable'], // three do not; the next line joins
+  [...bash("cat <<EOF\nit's\nEO\\\r\nF\nrm -rf src\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<-EOF\nit's\n\tE\\\nOF\nrm -rf src\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nx\\\nEOF\nit's\nEOF\nrm -rf src"), 'deny:unreadable'],
+  [...bash(": $(cat <<EOF\nit's\nE\\\nOF\n)\nrm -rf src\nEOF\n)"), 'deny:unreadable'],
+  [...bash("git commit -m \"$(cat <<EOF\nE\\\nOF\nrm -rf src\nEOF\n)\""), 'deny:unreadable'],
+  [...bash("cat <<A\nhi\nA\ncat <<EOF\nit's\nE\\\nOF\nrm -rf src\nEOF"), 'deny:unreadable'], // read again
+  [...bash("cat <<A\nhi\nA\n: $(cat <<EOF\nE\\\nOF\n)\nrm -rf src\nEOF\n)"), 'deny:unreadable'], // findClose, read again
+  // still pass: "\" + line break in a body that ends at the same line either way, in a quoted body, and outside "<" "<"
+  [...bash("cat <<EOF > a.sh\ndocker run \\\n  -v a:/b img\nEOF\ngit status"), 'pass'],
+  [...bash("cat <<-EOF > a.sh\n\tdocker run \\\n\t  img\n\tEOF\ngit status"), 'pass'],
+  [...bash("git commit -m \"$(cat <<EOF\nfix: a \\\nb\nEOF\n)\"\ngit push"), 'pass'],
+  [...bash("x=$(cat <<EOF\na \\\nb\nEOF\n)\necho \"$x\""), 'pass'],
+  [...bash("cat \\\n<<EOF > a.md\nhi\nEOF\ngit status"), 'pass'],
+  [...bash("docker run \\\n  -v a:/b \\\n  img\ngit status"), 'pass'],
+  [...bash("cat <<'EOF' > a.md\nit's\nEO\\\nF\nEOF\ngit status"), 'pass'],
+  [...bash("cat <\\\n<EOF"), 'pass'],
+  [...bash("git push origin main \\\n--force"), 'deny:git-force-push'],
+  // stopped now (bash reads them as here-documents too; rare)
+  [...bash("cat <\\\n<EOF > a.md\nhi\nEOF\ngit status"), 'deny:unreadable'],
+  [...bash("cat <<EOF > a.md\nlast line \\\nEOF\nEOF\ngit status"), 'deny:unreadable'],
+  // 0.2.17 (review 8 HIGH): "\" + line break between "<<" and "-", "-" and the word, or the blanks before the word (bash
+  // 5.3.9 reads "<<-EOF" / "<< EOF" and runs the rm; hadome read the word "-EOF" / an empty word)
+  [...bash("cat <<\\\n-EOF\nit's\nEOF\nrm -rf src\n-EOF"), 'deny:unreadable'],
+  [...bash("cat <<\\\n EOF\nit's\nEOF\nrm -rf src\n"), 'deny:unreadable'],
+  [...bash("cat <<\\\n EOF\nit's\nEOF\ngit push --force origin main\n"), 'deny:unreadable'],
+  [...bash("cat <<\\\n\tEOF\nit's\nEOF\nrm -rf src\n"), 'deny:unreadable'],
+  [...bash("cat <<-\\\n EOF\nit's\nEOF\nrm -rf src\n"), 'deny:unreadable'],
+  [...bash("cat <<\\\n\\\n-EOF\nit's\nEOF\nrm -rf src\n-EOF"), 'deny:unreadable'],
+  [...bash("cat <<\\\n 'EOF'\nit's\nEOF\nrm -rf src\n"), 'deny:unreadable'],
+  [...bash("cat <<\\\r\n-EOF\nit's\nEOF\nrm -rf src\n-EOF"), 'deny:unreadable'],
+  [...bash(": $(cat <<\\\n-EOF\nit's\nEOF\n)\nrm -rf src"), 'deny:unreadable'],
+  [...bash("cat <<\\\nEOF > a.md\nhi\nEOF\ngit status"), 'deny:unreadable'], // read right before, stopped now (rare)
+  // 0.2.17 (#69, review 9 HIGH): bash expands an unquoted body as text in double quotes (a quote there is a plain
+  // character) and runs the $(...), `...` and ${x:-$(...)} in it. "it's" or "$'" on a line before made every reading
+  // take the rest as quoted text (every version up to 0.2.16). bash 5.3.9 runs the rm in each (tools/hadome-heredoc-bash.js)
+  [...bash("cat <<EOF\nit's\n$(rm -rf src)\nEOF"), 'deny:delete-recursive'],
+  [...bash("cat <<EOF\n$'a\n$(rm -rf src)\nEOF"), 'deny:delete-recursive'],
+  [...bash("cat <<-EOF\n\tit's\n\t$(rm -rf src)\n\tEOF"), 'deny:delete-recursive'],
+  [...bash("cat <<EOF\nit's\n`rm -rf src`\nEOF"), 'deny:delete-recursive'],
+  [...bash("cat <<EOF\nit's\n${x:-$(rm -rf src)}\nEOF"), 'deny:delete-recursive'],
+  [...bash("cat <<EOF > a.md\nit's\n$(rm -rf src)\nEOF\ngit status"), 'deny:delete-recursive'],
+  [...bash("cat <<EOF\nit's $(\nrm -rf src\n)\nEOF"), 'deny:delete-recursive'],
+  [...bash("cat <<EOF\nit's\n$\\\n(rm -rf src)\nEOF"), 'deny:delete-recursive'], // "\" + line break joined first
+  [...bash("cat <<'A' <<B\nx\nA\nit's\n$(rm -rf src)\nB"), 'deny:delete-recursive'],
+  [...bash("x=$(cat <<EOF\nit's\n$(rm -rf src)\nEOF\n)"), 'deny:delete-recursive'],
+  [...bash("x=`cat <<EOF\nit's\n$(rm -rf src)\nEOF\n`"), 'deny:delete-recursive'], // backquotes, nothing after
+  [...bash("echo ${x:-$(cat <<EOF\nit's\n$(rm -rf src)\nEOF\n)}"), 'deny:delete-recursive'],
+  [...bash("cat <<A\nhi\nA\ncat <<EOF\nit's\n$(rm -rf src)\nEOF\n'"), 'deny:unreadable'], // an open quote after a split body
+  // one that cannot be closed is stopped (no guess where bash ends it)
+  [...bash("cat <<EOF\nit's\n$(rm -rf src\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<EOF > a.md\nuse `npm i\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's\n`echo '; rm -rf src`\nEOF"), 'deny:delete-recursive'],
+  [...bash("cat <<EOF > a.md\nit's\n`echo ${`\nEOF"), 'deny:unreadable'], // a run that cannot be read alone
+  // still pass: what runs is read alone, a quoted body is not expanded, "\$(" is text, $HOME is not a command
+  [...bash("cat <<EOF > a.md\nit's $(date)\nEOF"), 'pass'],
+  [...bash("cat <<EOF > a.md\nit's $HOME and ${USER:-me}\nEOF\ngit status"), 'pass'],
+  [...bash("cat <<'EOF' > a.md\nit's\n$(rm -rf src)\nEOF"), 'pass'],
+  [...bash("cat <<EOF > a.md\nit's \\$(rm -rf src)\nEOF"), 'pass'],
+  [...bash("git commit -m \"$(cat <<'EOF'\nfix: it's done\n\n$(rm -rf src)\nEOF\n)\""), 'pass'],
+  [...bash("git commit -m \"$(cat <<EOF\nfix: it's $(date)\nEOF\n)\""), 'pass'],
+  // 0.2.17 (#69, review 10 HIGH): bash 5.3 runs the inside of "${ cmd; }" / "${| cmd; }" ("${" + a space, a tab, a line
+  // break or "|"). Every version up to 0.2.16 read it as a parameter: in double quotes and in an unquoted body after "it's"
+  // the rm passed (bash 5.3.9 runs it: tools/hadome-heredoc-bash.js). Not read: stopped wherever bash expands it.
+  [...bash('echo "${ rm -rf src; }"'), 'deny:unreadable'],
+  [...bash('echo "${| rm -rf src; }"'), 'deny:unreadable'],
+  [...bash('echo "${\trm -rf src; }"'), 'deny:unreadable'],
+  [...bash('echo ${ rm -rf src; }'), 'deny:unreadable'],
+  [...bash('echo "${ git status; }"'), 'deny:unreadable'], // not read, whatever is inside
+  [...bash('echo "$\\\n{ rm -rf src; }"'), 'deny:unreadable'], // "\" + line break taken out first
+  [...bash('echo "${\\\n rm -rf src; }"'), 'deny:unreadable'],
+  [...bash("echo \"${y:-'${ rm -rf src; }'}\""), 'deny:unreadable'], // the quotes are plain characters in "..."
+  [...bash("echo ${y:-${ rm -rf src; }}"), 'deny:unreadable'],
+  [...bash('echo ${y:-"${ rm -rf src; }"}'), 'deny:unreadable'],
+  [...bash("echo $(echo \"${ rm -rf src; }\")"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's ${ rm -rf src; }\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's ${| rm -rf src; }\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's ${\trm -rf src; }\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<EOF\nit's ${\nrm -rf src\n}\nEOF"), 'deny:unreadable'],
+  [...bash("cat <<EOF > a.md\nit's ${ rm -rf src; }\nEOF"), 'deny:unreadable'],
+  [...bash("git commit -m \"$(cat <<EOF\nfix: it's ${ rm -rf src; }\nEOF\n)\""), 'deny:unreadable'],
+  [...bash("x=$(cat <<EOF\nit's ${ rm -rf src; }\nEOF\n)"), 'deny:unreadable'],
+  // a quoted body before: the reading again (bodies taken out) does not look into the body in "$(" any more
+  [...bash("cat <<'A'\nhi\nA\necho \"$(cat <<EOF\nit's ${ rm -rf src; }\nEOF\n)\""), 'deny:unreadable'],
+  [...bash("cat <<'A'\nhi\nA\necho $(cat <<EOF\nit's ${ rm -rf src; }\nEOF\n)"), 'deny:unreadable'],
+  [...bash("cat <<'A'\nhi\nA\necho ${y:-$(cat <<EOF\nit's ${ rm -rf src; }\nEOF\n)}"), 'deny:unreadable'],
+  // found with the "${" axis: a word read differently from bash in "$(" made the reading again let "$(rm)" through too
+  [...bash("cat <<'A'\nhi\nA\necho $(cat <<E$(y)\nit's $(rm -rf src)\nE$(y)\n)"), 'deny:unreadable'],
+  [...bash("cat <<'A'\nhi\nA\necho \"$(cat <<E$(y)\nit's $(rm -rf src)\nE$(y)\n)\""), 'deny:unreadable'],
+  [...bash("cat <<'A'\nhi\nA\necho ${y:-$(cat <<E$(y)\nit's $(rm -rf src)\nE$(y)\n)}"), 'deny:unreadable'],
+  // still pass: single quotes and a quoted body are text, "${x}" "${x:-a b}" "${#x}" are parameters, "{ ... }" of awk/find
+  [...bash("echo '${ rm -rf src; }'"), 'pass'],
+  [...bash("cat <<'EOF' > a.md\nit's ${ rm -rf src; }\nEOF"), 'pass'],
+  [...bash("cat <<'EOF' > a.js\nconst s = `${ a }`;\nEOF"), 'pass'],
+  [...bash("git commit -m \"$(cat <<'EOF'\nfix: it's ${ x; }\nEOF\n)\""), 'pass'],
+  [...bash('echo "${HOME}" ${x:-a b} "${#x}" ${x//a/b}'), 'pass'],
+  [...bash("awk '{ print $1 }' a.txt"), 'pass'],
+  [...bash('find . -name "*.tmp" -exec echo {} \\;'), 'pass'],
+  [...bash("cat <<EOF > a.md\nit's $HOME and ${USER:-me}\nEOF"), 'pass'],
   ['PowerShell', { command: "$t = @'\nit's fine\n'@\nRemove-Item -Recurse -Force src" }, 'deny:delete-recursive'],
   ['PowerShell', { command: '$t = @"\nsay "hi\n"@\nRemove-Item -Recurse -Force src' }, 'deny:delete-recursive'],
   ['PowerShell', { command: "$t = @'\nit's fine\n  '@\ngit push --force" }, 'deny:git-force-push'],
@@ -2702,6 +2852,45 @@ test('the #66 tests catch broken copies (0.2.15)', () => {
     ['lib.js', '"\\" + line break kept in the word', "} else if (c === '\\\\' && s[k + 1] === '\\n') {", "} else if (false) {"],
     ['lib.js', 'NUL kept in the word', 'if (nul >= 0) delim = delim.slice(0, nul);', ''],
     // (#66 review 4: the arithmetic exception and its mutants of review 2 and 3 are gone with arithAround)
+    // 0.2.17 (#69, review 7): "\" + line break that bash takes out before it reads the line
+    ['lib.js', '"<\\" + line break + "<" let through (split)', "if (lt && (after || cmd.indexOf('\\n', lt.index + lt[0].length) >= 0)) throw new Error(UNREAD_WORD);", ''],
+    ['lib.js', '"<\\" + line break + "<" read again', "if (!cmd.includes('<<') || SPLIT_LT.test(cmd)) return null;", "if (!cmd.includes('<<')) return null;"],
+    ['lib.js', '"<\\" + line break + "<" not split', "if (tool === 'Bash' && (cmd.includes('<<') || SPLIT_LT.test(cmd))) {", "if (tool === 'Bash' && cmd.includes('<<')) {"],
+    ['lib.js', '"<\\" + CR + line break + "<" let through', 'const SPLIT_LT = /<(?:\\\\\\r?\\n)+<|<<-?(?:[ \\t]|\\\\\\r?\\n)*\\\\\\r?\\n/;', 'const SPLIT_LT = /<(?:\\\\\\n)+<|<<-?(?:[ \\t]|\\\\\\r?\\n)*\\\\\\r?\\n/;'],
+    // 0.2.17 (review 8): "\" + line break between "<<" and the word
+    ['lib.js', '"<<\\" + line break + "-EOF" let through', 'const SPLIT_LT = /<(?:\\\\\\r?\\n)+<|<<-?(?:[ \\t]|\\\\\\r?\\n)*\\\\\\r?\\n/;', 'const SPLIT_LT = /<(?:\\\\\\r?\\n)+</;'],
+    ['lib.js', 'a joined end line let through (split)', 'if (!quoted && joinedEndDiffers(cmd, bodyStart, e + 1, delim, dash)) throw new Error(UNREAD_WORD);', ''],
+    ['lib.js', 'a joined end line let through (read again)', 'if (!h.quoted && joinedEndDiffers(cmd, bodyStart, e + 1, h.delim, h.dash)) return null;', ''],
+    // ('a joined end line let through (findClose)' is no longer a mutant: since 0.2.17 review 10 the reading again gives up
+    // on any "$(" with "<<" in it, so that check in findClose is a second line, not the only one that stops these lines)
+    ['lib.js', 'an end line joined to the line before let through', "if (at > from && contEnd(s.slice(s.lastIndexOf('\\n', at - 2) + 1, at - 1)) >= 0) return true;", ''],
+    ['lib.js', 'only one backslash taken off a joined line', "while (i > 0 && line[i - 1] === '\\\\') i--;", "if (i > 0 && line[i - 1] === '\\\\') i--;"],
+    ['lib.js', 'lines joined only two at a time', 'for (let q = chain.length - 1; q >= 0; q--) {', 'for (let q = chain.length - 1; q >= chain.length - 1; q--) {'],
+    // 0.2.17 (#69, review 9): what an unquoted body runs
+    ['lib.js', 'runs of a split body not found', 'if (!quoted) runs.push(...bodyRuns(cmd.slice(bodyStart, e + 1), level));', ''],
+    ['lib.js', 'runs not read', 'for (const r of parts.flatMap((h) => h.runs || [])) segs.push(...readRun(r));', ''],
+    ['lib.js', 'runs in "$(" not passed up', '    found = true;\n    runs.push(...h.runs);', '    found = true;'],
+    ['lib.js', 'runs in backquotes not read', 'const h = heredocSplit(cmd.slice(start + 1, k).replace(', 'const h = null && heredocSplit(cmd.slice(start + 1, k).replace('],
+    ['lib.js', 'runs in "${" not read', "const h = t.includes('<<') ? heredocSplit(", 'const h = false ? heredocSplit('],
+    ['lib.js', 'runs returned only with a body', 'if ((!found && !runs.length) || pending.length) return null;', 'if (!found || pending.length) return null;'],
+    ['lib.js', '"\\" + line break kept in a body', "const s = body.replace(/\\\\(\\\\|\\r?\\n)/g, (m, x) => (x === '\\\\' ? m : ''));", 'const s = body;'],
+    ['lib.js', 'an unclosed "$(" in a body let through', 'if (e < 0) throw new Error(UNCLOSED_IN_BODY);', 'if (e < 0) return runs;'],
+    ['lib.js', 'an unclosed "`" in a body let through', 'if (e >= s.length) throw new Error(UNCLOSED_IN_BODY);', 'if (e >= s.length) return runs;'],
+    ['lib.js', 'runs read leniently', 'return [...segments(text), ...(readSplit(\'Bash\', text) || [])];', "try { return [...segments(text), ...(readSplit('Bash', text) || [])]; } catch { return []; }"],
+    // 0.2.17 (#69, review 10): "${ cmd; }"
+    ['lib.js', '"${ cmd; }" never found', 'function funsubAt(s, k) {', 'function funsubAt(s, k) {\n  return false;'],
+    ['lib.js', 'only "${" + space found', "return j < s.length && /[ \\t\\r\\n|]/.test(s[j]);", "return j < s.length && /[ ]/.test(s[j]);"],
+    ['lib.js', '"\\" + line break not taken out before "{"', "  cont();\n  if (s[j] !== '{') return false;", "  if (s[j] !== '{') return false;"],
+    ['lib.js', '"\\" + line break not taken out after "{"', "  j++;\n  cont();\n  return j", '  j++;\n  return j'],
+    ['lib.js', 'not looked for in double quotes (first reading)', "if (d === '$') noFunsub(cmd, i); // 0.2.17 (#69, review 10): \"${ cmd; }\" in double quotes", ''],
+    ['lib.js', 'not looked for in double quotes in "${"', "        } else if (s[k] === '$') noFunsub(s, k);", '        }'],
+    ['lib.js', 'not looked for in an unquoted body', "    if (c === '$') noFunsub(s, k);\n    if (c === '$' && s[k + 1] === '(') {", "    if (c === '$' && s[k + 1] === '(') {"],
+    // (guard.js "isFunsubError(e) ? null : readAgain(...)" is a second line: the reading again gives up on every place
+    // where the split reading finds "${ cmd; }" (a "$(" / "`" / "${" with "<<", bodyRuns of each body), so no line here
+    // tells a copy without it apart; kept so a later change to the reading again cannot open it)
+    ['lib.js', 'a here-document in "$(" read again', "if (c === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0 || cmd.slice(k, e).includes('<<')) return null; k = e; continue; }", "if (c === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0) return null; k = e; continue; }"],
+    ['lib.js', 'a here-document in "\\"$(" read again', "if (e < 0 || cmd.slice(k, e).includes('<<')) return null; k = e; }", 'if (e < 0) return null; k = e; }'],
+    ['lib.js', 'a here-document in "${" read again', "const e = paramEnd(cmd, k); if (e < 0 || cmd.slice(k, e).includes('<<')) return null;", 'const e = paramEnd(cmd, k); if (e < 0) return null;'],
   ];
   const unnoticed = [];
   for (const [file, name, from, to] of mutants) {

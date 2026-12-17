@@ -455,6 +455,73 @@ const startsWord = (s, k, start) => k === start || /[\s;&|()]/.test(s[k - 1]);
 // $( inside "..." inside $( ... nests by calling findClose again; past this depth the line is not read (the caller stops it).
 const MAX_SUBST_DEPTH = 50;
 
+// 0.2.17 (#69, review 7): bash takes "\" + line break out before it reads a line, so "<\" + line break + "<EOF" is a
+// here-document, while every reader here looks for "<<" as it is written. A line with "<", "\" + line break and "<" and a
+// line after it is stopped (heredocSplit throws, heredocBodiesOut gives up). Quotes are not read for it: a body may hold
+// any quote, so where a quote ends cannot be told before the bodies are found. "\" + CR + line break too (bash 5.3.9 on
+// Windows joins it as well).
+// 0.2.17 (#69, review 8): "\" + line break between "<<" and "-", between "-" and the word, or among the blanks before
+// the word ("<<\" + line break + "-EOF" is "<<-EOF" in bash, "<<\" + line break + " EOF" is "<< EOF") is stopped the
+// same way (a line after it); "<<\" + line break + "EOF" too (one simple rule on the safe side).
+const SPLIT_LT = /<(?:\\\r?\n)+<|<<-?(?:[ \t]|\\\r?\n)*\\\r?\n/;
+// 0.2.17 (#69, review 7): bash reads the body of a here-document whose word is not quoted with "\" + line break taken out
+// and compares the joined line with the end word: "EO\" + line break + "F" ends the body, "x\" + line break + "EOF" does
+// not. Whether a line ending in several backslashes is joined is not simple (bash 5.3.9: 1, 2 and 5 backslashes join,
+// 3 and 4 do not; "\" + CR joins too; the tabs of "<<-" come off the joined line's start only), so it is not followed:
+// any line ending in "\" is taken as maybe joined, with all of its last backslashes taken out (the end word of a word
+// without quotes has no backslash). The readers here compare each line as it is written. Returns true when bash may end
+// the body at another line than that one (from = index of the first body line, at = index of the end line found as
+// written): the line before the end line ends in "\", or some lines ending in "\" before it joined with the line after
+// them make the end word. The caller stops the line then (one reading, the safe side). paren: a line that starts with
+// the word and ")" ends it too (findClose). Each line is joined backwards at most once (the work stays linear).
+// 0.2.17 (review 8): counted from the line's end, not a regular expression (/\\+\r?$/ went back from every start in a
+// long run of "\" ending in another character: 100KB took 13.7 s, past the hook's 10 s). The index where the last run of
+// "\" (before an optional CR) starts, or -1 (the line does not end in "\").
+function contEnd(line) {
+  let e = line.length;
+  if (line[e - 1] === '\r') e--;
+  let i = e;
+  while (i > 0 && line[i - 1] === '\\') i--;
+  return i < e ? i : -1;
+}
+function joinedEndDiffers(s, from, at, delim, dash, paren = false) {
+  const lineEnd = s.indexOf('\n', at);
+  if (!/\\\r?\n/.test(s.slice(from, lineEnd < 0 ? s.length : lineEnd + 1))) return false;
+  if (at > from && contEnd(s.slice(s.lastIndexOf('\n', at - 2) + 1, at - 1)) >= 0) return true;
+  const L = delim.length + 2; // enough of the joined line to tell "EOF", "EOF\r" and "EOF)" apart
+  const ends = (t, longer) => {
+    const bare = t.replace(/\r$/, '');
+    return (!longer && bare === delim) || (paren && bare.startsWith(delim + ')'));
+  };
+  let chain = []; // the lines just before, each ending in "\" (the backslashes and CR taken out)
+  for (let p = from; p < at; ) {
+    const next = s.indexOf('\n', p);
+    const line = s.slice(p, next);
+    p = next + 1;
+    const m = contEnd(line);
+    if (m >= 0) { chain.push(line.slice(0, m)); continue; }
+    if (!chain.length) continue;
+    // the joined line, its leading tabs counted apart (lead) when "<<-" takes them off, the rest cut to L characters
+    let lead = dash ? /^\t*/.exec(line)[0].length : 0;
+    let body = line.slice(lead, lead + L + 1);
+    let longer = line.length - lead > L + 1;
+    for (let q = chain.length - 1; q >= 0; q--) {
+      const a = chain[q];
+      const la = dash ? /^\t*/.exec(a)[0].length : 0;
+      if (dash && la === a.length) { lead += la; } else {
+        const t = a.slice(la) + '\t'.repeat(Math.min(lead, L + 1)) + body;
+        longer = longer || t.length > L + 1;
+        body = t.slice(0, L + 1);
+        lead = la;
+      }
+      if (ends(body, longer)) return true;
+    }
+    chain = [];
+  }
+  return false;
+}
+const UNREAD_WORD = 'hadome: a here-document end word that is not read the way bash reads it';
+
 // "esac" ends a case only where a command starts (after ; & a line break or "in"); in "echo esac" it is an argument.
 // When unsure the case stays open, so the substitution closes later (more is read), never earlier.
 function atCommand(s, k, start) {
@@ -471,12 +538,38 @@ function atCommand(s, k, start) {
 // searched to the end again from every "${", so "${X:-" repeated a few hundred KB took longer than the 10 s hook
 // timeout, which turns every rule off. bash itself does not run a line with an unclosed "${" (a syntax error).
 const UNCLOSED_PARAM = 'hadome: "${" is not closed';
+// 0.2.17 (#69, review 10 HIGH): bash 5.3 runs the inside of "${ command; }" and "${| command; }" in the current shell:
+// "${" followed by a space, a tab, a line break or "|" (bash 5.3.9: only those four of the 127 ASCII characters, unquoted
+// and in double quotes). Every version up to 0.2.16 read it as a parameter, so "echo "${ rm -rf src; }"" passed. It is
+// not read (finding its "}" needs the commands inside read): the line is stopped, wherever bash expands it (outside
+// quotes, in double quotes, in the body of a here-document whose word is not quoted). "\" + line break is taken out
+// first, as bash does ("$\" + line break + "{ cmd; }" runs too); a CR after "${" is stopped as well (the safe side).
+// "$${ x; }" in double quotes or in a body is stopped too (bash reads "$$" there, but the rule stays one simple rule).
+const FUNSUB = 'hadome: "${ command; }" (bash 5.3 runs the inside) is not read';
+function funsubAt(s, k) {
+  let j = k + 1;
+  const cont = () => {
+    while (s[j] === '\\' && (s[j + 1] === '\n' || (s[j + 1] === '\r' && s[j + 2] === '\n'))) j += s[j + 1] === '\n' ? 2 : 3;
+  };
+  cont();
+  if (s[j] !== '{') return false;
+  j++;
+  cont();
+  return j < s.length && /[ \t\r\n|]/.test(s[j]);
+}
+// throws for "${ command; }" at s[k] (s[k] === '$')
+function noFunsub(s, k) {
+  if (funsubAt(s, k)) throw new Error(FUNSUB);
+}
+const isFunsubError = (e) => !!e && e.message === FUNSUB;
 function paramEnd(s, i, level = 0, inners) {
+  noFunsub(s, i);
   let nest = 1;
   for (let k = i + 2; k < s.length; k++) {
     const c = s[k];
     if (c === '\\') { k++; continue; }
     if (c === "'") { const e = s.indexOf("'", k + 1); if (e < 0) return -1; k = e; continue; }
+    if (c === '$') noFunsub(s, k);
     if (c === '"') {
       for (k++; k < s.length && s[k] !== '"'; k++) {
         if (s[k] === '\\') k++;
@@ -485,7 +578,7 @@ function paramEnd(s, i, level = 0, inners) {
           if (e < 0) return -1;
           if (inners) inners.push(s.slice(k + 2, e));
           k = e;
-        }
+        } else if (s[k] === '$') noFunsub(s, k);
       }
       if (k >= s.length) return -1;
       continue;
@@ -518,6 +611,7 @@ function findClose(s, start, level = 0) {
     // $'...' has its own escapes: in $'\' ) ' the quote after \ does not end it
     if (c === "'" && s[k - 1] === '$') { const e = decodeAnsiC(s, k).end; if (e >= s.length) return -1; k = e; continue; }
     if (c === "'") { const e = s.indexOf("'", k + 1); if (e < 0) return -1; k = e; continue; }
+    if (c === '$') noFunsub(s, k); // 0.2.17 (#69, review 10): "${ cmd; }"
     // "$$" (the shell's PID) is one unit: in "$${" the "{" is a plain character, not "${"
     if (c === '$' && s[k + 1] === '$') { k++; continue; }
     // ${x:- #}: the "#" is not a comment
@@ -526,6 +620,7 @@ function findClose(s, start, level = 0) {
       for (k++; k < s.length && s[k] !== '"'; k++) {
         if (s[k] === '\\') k++;
         else if (s[k] === '$' && s[k + 1] === '(') { const e = findClose(s, k + 2, level + 1); if (e < 0) return -1; k = e; }
+        else if (s[k] === '$') noFunsub(s, k);
       }
       if (k >= s.length) return -1;
       continue;
@@ -541,16 +636,19 @@ function findClose(s, start, level = 0) {
     if (c === '<' && s[k + 1] === '<' && s[k + 2] !== '<') {
       const m = heredocOp(s, k);
       // #66 review 5: only "<<-" takes the tabs off the end line
-      if (m) { heredocs.push({ delim: m.delim, dash: s[k + 2] === '-' }); k += m.len - 1; continue; }
+      if (m) { heredocs.push({ delim: m.delim, dash: s[k + 2] === '-', quoted: m.quoted }); k += m.len - 1; continue; }
     }
     if (c === '\n' && heredocs.length) {
-      for (const { delim, dash } of heredocs) {
+      for (const { delim, dash, quoted } of heredocs) {
         let e = k;
+        const from = k + 1;
         for (;;) {
           const next = s.indexOf('\n', e + 1);
           const line = s.slice(e + 1, next < 0 ? s.length : next);
           const bare = (dash ? line.replace(/^\t+/, '') : line).replace(/\r$/, '');
           if (bare === delim || bare.startsWith(delim + ')')) {
+            // 0.2.17 (#69): bash may end the body at another line ("\" + line break joined): not read
+            if (!quoted && joinedEndDiffers(s, from, e + 1, delim, dash, true)) throw new Error(UNREAD_WORD);
             // "EOF)" on one line: the delimiter ends the body and the ")" closes the substitution
             e = bare === delim ? (next < 0 ? s.length : next) - 1 : e + line.indexOf(delim) + delim.length;
             break;
@@ -610,8 +708,19 @@ function withoutCatHeredocs(text) {
   const bare = (l) => (dash ? l.replace(/^\t+/, '') : l).replace(/\r$/, '');
   while (e < lines.length && bare(lines[e]) !== delim && !bare(lines[e]).startsWith(delim + ')')) e++;
   if (e >= lines.length) return { text, extra: [] }; // no end line: read it all as commands
+  // (0.2.17 #69: a body that bash ends at another line, "\" + line break joined, is not checked here: findClose throws
+  // for it first, so the split reading stops the line)
   const body = lines.slice(0, e).join('\n');
   const quoted = op.quoted;
+  // 0.2.17 (#69, review 10): a "${ cmd; }" in an unquoted body is stopped here too (this reading takes the body out, and
+  // the line read again without top-level bodies comes back through here); only that error is passed on
+  if (!quoted) {
+    try {
+      bodyRuns(body);
+    } catch (err) {
+      if (isFunsubError(err)) throw err;
+    }
+  }
   const end = bare(lines[e]);
   const rest = [end.startsWith(delim + ')') ? end.slice(delim.length) : '', ...lines.slice(e + 1)].join('\n');
   return { text: 'cat\n' + rest, extra: quoted ? [] : substitutions(body) };
@@ -659,6 +768,7 @@ function tokenizePosix(cmd, inners) {
       continue;
     }
     // ${...} is part of one word ("#" inside is not a comment); a $(...) inside is still read
+    if (c === '$') noFunsub(cmd, i); // 0.2.17 (#69, review 10): "${ cmd; }"
     // "$$" is one unit: in "$${" the "{" is a plain character
     if (c === '$' && cmd[i + 1] === '$') { cur += '$$'; hasCur = true; i++; continue; }
     // 0.2.11: an unquoted $IFS, ${IFS} or ${IFS:0:1} is the field separator (a space by default) and splits the word:
@@ -694,6 +804,7 @@ function tokenizePosix(cmd, inners) {
           cur += d;
           continue;
         }
+        if (d === '$') noFunsub(cmd, i); // 0.2.17 (#69, review 10): "${ cmd; }" in double quotes
         if (d === '$' && cmd[i + 1] === '(') {
           const e = findClose(cmd, i + 2);
           const end = e < 0 ? cmd.length : e;
@@ -1088,13 +1199,12 @@ const COMMIT_STDIN_OK = new Set(['-F-', '--file=-', '-a', '--all', '--allow-empt
 
 // The line with the bodies of top-level here-documents fed to a data command taken out. Returns { text, segs } or null.
 function heredocBodiesOut(cmd) {
-  if (!cmd.includes('<<')) return null;
+  if (!cmd.includes('<<') || SPLIT_LT.test(cmd)) return null; // 0.2.17 (#69): "<\" + line break + "<" is not read here
   let out = '';
   let copied = 0; // cmd[copied..] is not yet in out
   let cmdStart = 0;
   let pending = [];
   let found = false;
-  const extra = [];
   const segs = [];
   try {
     for (let k = 0; k < cmd.length; k++) {
@@ -1105,15 +1215,20 @@ function heredocBodiesOut(cmd) {
       if (c === '"') {
         for (k++; k < cmd.length && cmd[k] !== '"'; k++) {
           if (cmd[k] === '\\') k++;
-          else if (cmd[k] === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0) return null; k = e; }
+          else if (cmd[k] === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0 || cmd.slice(k, e).includes('<<')) return null; k = e; }
           else if (cmd[k] === '`') { const s = k; k++; while (k < cmd.length && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1; if (k >= cmd.length || cmd.slice(s, k).includes('<<')) return null; }
+          else if (cmd[k] === '$' && funsubAt(cmd, k)) return null; // 0.2.17 (#69, review 10)
         }
         if (k >= cmd.length) return null;
         continue;
       }
+      if (c === '$' && funsubAt(cmd, k)) return null; // 0.2.17 (#69, review 10): "${ cmd; }" is not read
       if (c === '$' && cmd[k + 1] === '$') { k++; continue; }
-      if (c === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0) return null; k = e; continue; }
-      if (c === '$' && cmd[k + 1] === '{') { const e = paramEnd(cmd, k); if (e < 0) return null; k = e; continue; }
+      // 0.2.17 (#69, review 10): a here-document in "$(" (or in a "$(" in "${") is not read here: this reading does not look
+      // into its body, and the line read again would read an "it's" there as an open quote (what the body runs after it
+      // was let through when the here-document reading had stopped the line for another reason): give up
+      if (c === '$' && cmd[k + 1] === '(') { const e = findClose(cmd, k + 2); if (e < 0 || cmd.slice(k, e).includes('<<')) return null; k = e; continue; }
+      if (c === '$' && cmd[k + 1] === '{') { const e = paramEnd(cmd, k); if (e < 0 || cmd.slice(k, e).includes('<<')) return null; k = e; continue; }
       // 0.2.16 (#68): a here-document in backquotes is not read here (its body may swallow the reading of the text): give up
       if (c === '`') { const s = k; k++; while (k < cmd.length && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1; if (k >= cmd.length || cmd.slice(s, k).includes('<<')) return null; continue; }
       if (c === '#' && startsWord(cmd, k, 0)) { const e = cmd.indexOf('\n', k); if (e < 0) break; k = e - 1; continue; }
@@ -1147,12 +1262,17 @@ function heredocBodiesOut(cmd) {
             const line = cmd.slice(e + 1, next < 0 ? cmd.length : next);
             const bare = (h.dash ? line.replace(/^\t+/, '') : line).replace(/\r$/, '');
             if (bare === h.delim) {
+              // 0.2.17 (#69): bash may end the body at another line ("\" + line break joined): give up
+              if (!h.quoted && joinedEndDiffers(cmd, bodyStart, e + 1, h.delim, h.dash)) return null;
               const body = cmd.slice(bodyStart, e + 1);
+              // "<<EOF" still runs $(...) and `...` in the body. 0.2.17 (#69, review 9): taken out the way bash finds
+              // them (a quote in the body is a plain character) and each read alone, strictly (bodyRuns, readRun); for
+              // every unquoted body, not only the ones taken out of the line. One that cannot be read gives up (throws).
+              if (!h.quoted) for (const r of bodyRuns(body)) segs.push(...readRun(r));
               if (sink) {
                 found = true;
                 out += cmd.slice(copied, bodyStart);
                 copied = next < 0 ? cmd.length : next + 1;
-                if (!h.quoted) extra.push(...substitutions(body)); // "<<EOF" still runs $(...) and `...` in the body
                 if (Object.prototype.hasOwnProperty.call(HEREDOC_CODE_FLAG, sink)) segs.push({ name: sink, args: [HEREDOC_CODE_FLAG[sink], body] });
               }
               e = next < 0 ? cmd.length : next;
@@ -1172,10 +1292,55 @@ function heredocBodiesOut(cmd) {
   }
   if (!found || pending.length) return null;
   out += cmd.slice(copied);
-  return { text: [out, ...extra].join('\n'), segs };
+  return { text: out, segs };
 }
 
-const UNREAD_WORD = 'hadome: a here-document end word that is not read the way bash reads it';
+// 0.2.17 (#69, review 9 HIGH): bash expands the body of a here-document whose word is not quoted the way it expands text
+// in double quotes: $(...), `...` and the $(...) in ${...} run, and a quote there is a plain character. The readings
+// here took "it's" or "$'" in such a body as an open quote and read the $(rm -rf src) after it as quoted text (every
+// version up to 0.2.16). The text each one runs, found with every quote of the body taken as a plain character (the
+// quotes inside $(...) are read: findClose). "\" + line break is taken out first (bash joins the lines of such a body);
+// "\" + another character is skipped ("\$(" is text). Throws when a "$(" or "`" is not closed (the line is stopped: no
+// guess where bash ends it). Only $( and ` are looked for: "${x:-$(...)}" and "$((...))" hold a "$(" too, so ${ is not
+// read for its end (a ${ that bash reads with quotes inside can only hide a "$(" from bash, not from this search).
+const UNCLOSED_IN_BODY = 'hadome: a "$(" or "`" in a here-document body is not closed';
+// 0.2.17 (#69, review 10): a "${ cmd; }" in the body throws FUNSUB (funsubAt).
+function bodyRuns(body, level = 0) {
+  const s = body.replace(/\\(\\|\r?\n)/g, (m, x) => (x === '\\' ? m : ''));
+  const runs = [];
+  for (let k = 0; k < s.length; k++) {
+    const c = s[k];
+    if (c === '\\') { k++; continue; }
+    if (c === '$') noFunsub(s, k);
+    if (c === '$' && s[k + 1] === '(') {
+      const e = findClose(s, k + 2, level + 1);
+      if (e < 0) throw new Error(UNCLOSED_IN_BODY);
+      runs.push(s.slice(k + 2, e));
+      k = e;
+    } else if (c === '`') {
+      let e = k + 1;
+      while (e < s.length && s[e] !== '`') e += s[e] === '\\' ? 2 : 1;
+      if (e >= s.length) throw new Error(UNCLOSED_IN_BODY);
+      runs.push(s.slice(k + 1, e).replace(/\\([\\`$])/g, '$1'));
+      k = e;
+    }
+  }
+  return runs;
+}
+// A text that bash runs from a here-document body (bodyRuns), read strictly: the first reading and the split reading
+// (its own here-documents), throwing when either cannot read it. Nested past MAX_SUBST_DEPTH here-documents in bodies:
+// not read (throws), so a long nest does not read the same text again at every level.
+let runDepth = 0;
+function readRun(text) {
+  if (runDepth >= MAX_SUBST_DEPTH) throw new Error('hadome: command substitutions nested too deep');
+  runDepth++;
+  try {
+    return [...segments(text), ...(readSplit('Bash', text) || [])];
+  } finally {
+    runDepth--;
+  }
+}
+
 const NO_WORD = /^<<-?[ \t]*(?:[\s;&|()<>]|$)/;
 // true when heredocOp reads the end word the way bash does: no $(, ${, $[ or backquote outside single quotes (bash reads
 // those as units, blanks and quotes inside included, which heredocOp follows only for the plain cases).
@@ -1205,6 +1370,9 @@ function endWordSure(raw) {
 // up): the null cases are stopped then too, as for a body without its end line with lines after.
 const NONBLANK = /\S/g;
 function heredocSplit(cmd, level = 0, after = false) {
+  // 0.2.17 (#69, review 7): "<\" + line break + "<EOF" (bash joins it into "<<") with a line after it is stopped
+  const lt = SPLIT_LT.exec(cmd);
+  if (lt && (after || cmd.indexOf('\n', lt.index + lt[0].length) >= 0)) throw new Error(UNREAD_WORD);
   if (!cmd.includes('<<')) return null;
   // true when anything (not blank) is at or after cmd[i], here or after cmd in the line
   const more = (i) => {
@@ -1218,6 +1386,7 @@ function heredocSplit(cmd, level = 0, after = false) {
   let pending = [];
   let found = false;
   const bodies = [];
+  const runs = []; // 0.2.17 (#69, review 9): what bash runs from unquoted bodies (bodyRuns), read strictly by readSplit
   let nl = -2; // the next line break at or after the operator being read (-1: none)
   // $(...) at cmd[k]: the index of its ")", or -1. Its bodies are taken out of the text as well.
   const sub = (k, inQuote) => {
@@ -1232,6 +1401,7 @@ function heredocSplit(cmd, level = 0, after = false) {
     const h = heredocSplit(inner, level + 1, more(e + 1));
     if (!h) return e;
     found = true;
+    runs.push(...h.runs);
     out += cmd.slice(copied, k + 2) + h.text;
     copied = e;
     const w = inQuote ? withoutCatHeredocs(inner) : null;
@@ -1253,6 +1423,11 @@ function heredocSplit(cmd, level = 0, after = false) {
     if (cmd.slice(start + 1, k).includes('<<')) {
       if (inQuote) tickInQuote = true;
       else if (more(k + 1)) throw new Error(UNREAD_WORD);
+      // 0.2.17 (#69, review 9): nothing after them (the first reading stays), but what an unquoted body in them runs
+      // ("x=`cat <<EOF" "it's" "$(rm -rf src)" "EOF" "`") is read too. The inside is read with the backslashes bash
+      // takes off in backquotes (\\ \` \$) taken off; the line around it is read as before.
+      const h = heredocSplit(cmd.slice(start + 1, k).replace(/\\([\\`$])/g, '$1'), level + 1, true);
+      if (h) runs.push(...h.runs);
     }
     return k;
   };
@@ -1274,15 +1449,30 @@ function heredocSplit(cmd, level = 0, after = false) {
         if (cmd[k] === '\\') k++;
         else if (cmd[k] === '$' && cmd[k + 1] === '(') { const e = sub(k, true); if (e < 0) return giveUp(); k = e; }
         else if (cmd[k] === '`') { const e = backtick(k, true); if (e < 0) return giveUp(); k = e; }
+        else if (cmd[k] === '$') noFunsub(cmd, k); // 0.2.17 (#69, review 10)
       }
       if (k >= cmd.length) return giveUp();
       if (tickInQuote && more(k + 1)) throw new Error(UNREAD_WORD);
       tickInQuote = false;
       continue;
     }
+    if (c === '$') noFunsub(cmd, k); // 0.2.17 (#69, review 10): "${ cmd; }"
     if (c === '$' && cmd[k + 1] === '$') { k++; continue; }
     if (c === '$' && cmd[k + 1] === '(') { const e = sub(k, false); if (e < 0) return giveUp(); k = e; continue; }
-    if (c === '$' && cmd[k + 1] === '{') { const e = paramEnd(cmd, k); if (e >= 0) k = e; continue; }
+    if (c === '$' && cmd[k + 1] === '{') {
+      // 0.2.17 (#69, review 9): what an unquoted body in "${x:-$(cat <<EOF ...)}" runs is read too (only that: the line
+      // around it is read as before)
+      const inners = [];
+      const e = paramEnd(cmd, k, level, inners);
+      if (e >= 0) {
+        for (const t of inners) {
+          const h = t.includes('<<') ? heredocSplit(t, level + 1, more(e + 1)) : null;
+          if (h) runs.push(...h.runs);
+        }
+        k = e;
+      }
+      continue;
+    }
     if (c === '`') { const e = backtick(k); if (e < 0) return giveUp(); k = e; continue; }
     if (c === '#' && startsWord(cmd, k, 0)) { const e = cmd.indexOf('\n', k); if (e < 0) break; k = e - 1; continue; }
     if (c === '<' && cmd[k + 1] === '<' && cmd[k + 2] === '<') { k += 2; continue; }
@@ -1302,19 +1492,25 @@ function heredocSplit(cmd, level = 0, after = false) {
       }
       if (!m) return giveUp();
       // #66 review 5: only "<<-" takes the tabs off the end line ("<<EOF" + a line "\tEOF" goes on with the body)
-      pending.push({ delim: m.delim, plain, dash: cmd[k + 2] === '-' });
+      pending.push({ delim: m.delim, plain, dash: cmd[k + 2] === '-', quoted: m.quoted });
       k += m.len - 1;
       continue;
     }
     if (c === '\n' && pending.length) {
       let e = k; // the line break before the next body line
-      for (const { delim, plain, dash } of pending) {
+      for (const { delim, plain, dash, quoted } of pending) {
         const bodyStart = e + 1;
         for (;;) {
           const next = cmd.indexOf('\n', e + 1);
           const line = cmd.slice(e + 1, next < 0 ? cmd.length : next);
           if ((dash ? line.replace(/^\t+/, '') : line).replace(/\r$/, '') === delim) {
+            // 0.2.17 (#69, review 7): bash joins "\" + line break in an unquoted body before it compares with the word
+            // ("EO\" + line break + "F" ends it, "x\" + line break + "EOF" does not): a body that ends elsewhere that way
+            // is stopped (the line after the end bash finds may be swallowed by an open quote in the body read here)
+            if (!quoted && joinedEndDiffers(cmd, bodyStart, e + 1, delim, dash)) throw new Error(UNREAD_WORD);
             bodies.push(cmd.slice(bodyStart, e + 1));
+            // 0.2.17 (#69, review 9 HIGH): bash runs $(...) and `...` in an unquoted body, a quote there being text
+            if (!quoted) runs.push(...bodyRuns(cmd.slice(bodyStart, e + 1), level));
             out += cmd.slice(copied, bodyStart);
             copied = next < 0 ? cmd.length : next + 1;
             found = true;
@@ -1343,9 +1539,10 @@ function heredocSplit(cmd, level = 0, after = false) {
   // 0.2.16 (#68): in "$(" with anything after it, an operator without its body there may mean findClose ended the "$("
   // where bash does not ("$(true; (( ( $(case a in a) ;; esac) <<EOF )) )" + body lines + ")"): stopped too
   if (pending.length && (found || bodies.length || after)) throw new Error(UNREAD_WORD);
-  if (!found || pending.length) return null;
+  // 0.2.17 (#69, review 9): runs found in backquotes or "${" without a body taken out are returned too
+  if ((!found && !runs.length) || pending.length) return null;
   out += cmd.slice(copied);
-  return { text: out, bodies };
+  return { text: out, bodies, runs };
 }
 
 // 0.2.15 (#66): PowerShell here-strings. "@'" or '@"' at the end of a line starts one; a line that starts with "'@" / '"@'
@@ -1384,7 +1581,7 @@ function psHereSplit(cmd, lenient) {
 // PowerShell here-strings (@' ... '@, @" ... "@) are split the same way (psHereSplit).
 function readSplit(tool, cmd) {
   let parts = [];
-  if (tool === 'Bash' && cmd.includes('<<')) {
+  if (tool === 'Bash' && (cmd.includes('<<') || SPLIT_LT.test(cmd))) {
     const h = heredocSplit(cmd);
     if (h) parts.push(h);
   } else if (tool === 'PowerShell' && /@['"]/.test(cmd)) {
@@ -1397,6 +1594,8 @@ function readSplit(tool, cmd) {
   if (!parts.length) return null;
   const segs = [];
   for (const h of parts) segs.push(...segments(h.text));
+  // 0.2.17 (#69, review 9): what bash runs from an unquoted body is read strictly (one that cannot be read throws)
+  for (const r of parts.flatMap((h) => h.runs || [])) segs.push(...readRun(r));
   for (const b of parts.flatMap((h) => h.bodies)) {
     try {
       segs.push(...segments(b));
@@ -1489,6 +1688,7 @@ module.exports = {
   segments,
   readAgain,
   readSplit,
+  isFunsubError,
   baseName,
   isEnvFile,
   // value-taking option lists, for the tests that compare them with the CLIs' --help (test/cli-help/)

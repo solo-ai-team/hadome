@@ -5,7 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { readStdinJson, projectDir, appendEvent, segments, readAgain, readSplit, pickLang, DATA_DIR_NAME } = require('./lib');
+const { readStdinJson, projectDir, appendEvent, segments, readAgain, readSplit, isFunsubError, pickLang, DATA_DIR_NAME } = require('./lib');
 const { RULES } = require('./rules');
 
 const ALLOW_FILE = 'allow.json';
@@ -33,10 +33,11 @@ const MSG = {
   ja: {
     allowEdit: '[hadome] 止める仕組みの許可リスト（.hadome/allow.json）を書き換えようとしています。あなたが決めた変更かを確かめてから許可してください。',
     broken: `（${DATA_DIR_NAME}/${ALLOW_FILE} が JSON として読めないため、許可リストは使っていません）`,
+    // 0.2.17 (#69): the heredoc cases named too (they are most of the lines stopped here since 0.2.15)
     unreadable:
-      '[hadome] 止めました：命令を読み切れません（$( などの入れ子が深すぎるか、閉じていない ${ があります）\n' +
+      '[hadome] 止めました：命令を bash と同じに読み切れません（$( などの入れ子が深すぎる・閉じていない ${・bash 5.3 で中身が命令として動く ${ 命令; }・bash と読みが分かれうる heredoc〔バッククォートの中の <<、算術の << の後ろに行がある、行継続の \\ で分けた << や終わりの行〕のどれかです）\n' +
       '理由：中身を確かめられない命令は、通さずに止めます。\n' +
-      'AI へ：この命令は実行せず、もっと短い形に書き直すか、何をしたいかを利用者に日本語で説明して判断を仰いでください。\n' +
+      'AI へ：この命令は実行せず、書き直してください（例：バッククォートは $(...) に、\\ で続けた行は 1 行に、heredoc の後ろの命令は別の呼び出しに分ける）。または、何をしたいかを利用者に日本語で説明して判断を仰いでください。\n' +
       '利用者へ：必要な操作なら、あなた自身がターミナルで実行してください。',
     how: (id, command) => {
       const c = copyable(command);
@@ -70,18 +71,18 @@ const MSG = {
       `利用者へ：${how}${note}\n` +
       `（確認に答える人がいないとき）AI へ：許可されなかったときは、別の書き方で同じ操作をせず、利用者に日本語で判断を仰いでください。`,
     unreadableAsk:
-      '[hadome] 確認します：命令を読み切れません（$( などの入れ子が深すぎるか、閉じていない ${ があります）\n' +
+      '[hadome] 確認します：命令を bash と同じに読み切れません（$( などの入れ子が深すぎる・閉じていない ${・bash 5.3 で中身が命令として動く ${ 命令; }・bash と読みが分かれうる heredoc〔バッククォートの中の <<、算術の << の後ろに行がある、行継続の \\ で分けた << や終わりの行〕のどれかです）\n' +
       '理由：中身を確かめられない命令です。\n' +
       '利用者へ：中身を確かめてから許可してください。\n' +
-      '（確認に答える人がいないとき）AI へ：許可されなかったときは、もっと短い形に書き直すか、何をしたいかを利用者に日本語で説明して判断を仰いでください。',
+      '（確認に答える人がいないとき）AI へ：許可されなかったときは、書き直す（例：バッククォートは $(...) に、\\ で続けた行は 1 行に、heredoc の後ろの命令は別の呼び出しに分ける）か、何をしたいかを利用者に日本語で説明して判断を仰いでください。',
   },
   en: {
     allowEdit: "[hadome] Something is trying to change hadome's allow list (.hadome/allow.json). Allow it only if this is a change you decided on.",
     broken: ` (${DATA_DIR_NAME}/${ALLOW_FILE} is not valid JSON, so the allow list is not being used.)`,
     unreadable:
-      '[hadome] Stopped: this command cannot be read to the end ("$(" or similar nested too deep, or a "${" that is never closed)\n' +
+      '[hadome] Stopped: this command cannot be read the way bash reads it ("$(" or similar nested too deep, a "${" that is never closed, a "${ command; }" whose inside bash 5.3 runs, or a heredoc bash may read differently: "<<" in backquotes, "<<" in arithmetic with lines after it, or a "<<" or an end line split with "\\" + new line)\n' +
       'Why: a command whose content cannot be checked is stopped, not let through.\n' +
-      'To the AI: do not run this. Write it in a shorter form, or explain to the user what you want to do and ask them to decide.\n' +
+      'To the AI: do not run this. Rewrite it (for example: backquotes as $(...), lines joined with "\\" on one line, the commands after a heredoc in a separate call), or explain to the user what you want to do and ask them to decide.\n' +
       'To the user: if you really need this, run it yourself in your terminal.',
     how: (id, command) => {
       const c = copyable(command);
@@ -114,10 +115,10 @@ const MSG = {
       `To the user: ${how}${note}\n` +
       `(When no one can answer this prompt) To the AI: if this is not allowed, do not try the same operation written another way; ask the user to decide.`,
     unreadableAsk:
-      '[hadome] Confirm: this command cannot be read to the end ("$(" or similar nested too deep, or a "${" that is never closed)\n' +
+      '[hadome] Confirm: this command cannot be read the way bash reads it ("$(" or similar nested too deep, a "${" that is never closed, a "${ command; }" whose inside bash 5.3 runs, or a heredoc bash may read differently: "<<" in backquotes, "<<" in arithmetic with lines after it, or a "<<" or an end line split with "\\" + new line)\n' +
       'Why: its content cannot be checked.\n' +
       'To the user: allow it only after checking what it does.\n' +
-      '(When no one can answer this prompt) To the AI: if this is not allowed, write it in a shorter form, or explain to the user what you want to do and ask them to decide.',
+      '(When no one can answer this prompt) To the AI: if this is not allowed, rewrite it (for example: backquotes as $(...), lines joined with "\\" on one line, the commands after a heredoc in a separate call), or explain to the user what you want to do and ask them to decide.',
   },
 };
 
@@ -232,8 +233,10 @@ function decide(input) {
     try {
       const more = readSplit(tool, command);
       if (more) segs = segs.concat(more);
-    } catch {
-      const again = readAgain(tool, command);
+    } catch (e) {
+      // 0.2.17 (#69, review 10): "${ cmd; }" found by the here-document reading (bodies in "$(" too) is not read again:
+      // readAgain does not look into the bodies in "$(", so it would let the line through
+      const again = isFunsubError(e) ? null : readAgain(tool, command);
       if (again) segs = segs.concat(again);
       else unreadable = true;
     }
